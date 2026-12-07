@@ -33,7 +33,10 @@
 #
 #   9. value sources (`notes`, `uri`, `customField`), full-name matching, removal of
 #      keys dropped from the CR, and refusing/adopting a pre-existing Secret
-#  10. the namespace access policy: an unscoped CR is denied, an allowed one syncs
+#  10. `spec.target`: an ArgoCD repository credential, adding/editing/removing labels
+#      and annotations while hand-added ones survive, rejected labels, recreating the
+#      Secret on a type change, and applying the target to an adopted Secret
+#  11. the namespace access policy: an unscoped CR is denied, an allowed one syncs
 #
 # Nothing here touches any real/production cluster or Vaultwarden instance;
 # everything is created in and torn down with a dedicated kind cluster.
@@ -768,6 +771,161 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Step: labels, annotations, and type of the managed Secret (spec.target)
+# ---------------------------------------------------------------------------
+# Prints a jsonpath of a resource in the argocd namespace (empty if absent).
+argocd_get() {
+  kubectl -n argocd get "$1" "$2" -o "jsonpath=$3" 2>/dev/null || true
+}
+
+# Waits until a jsonpath of a resource in the argocd namespace has the given value.
+wait_argocd() {
+  local value=""
+  for _ in $(seq 1 60); do
+    value="$(argocd_get "$1" "$2" "$3")"
+    [ "$value" = "$4" ] && return 0
+    sleep 1
+  done
+  die "expected $3 of $1 $2 to be '$4', got: '$value' (lastSyncError: $(argocd_get vws "$2" '{.status.lastSyncError}'))"
+}
+
+# Waits until lastSyncError of the CR repo-lugnote contains the given text.
+wait_target_error() {
+  local err=""
+  for _ in $(seq 1 60); do
+    err="$(argocd_get vws repo-lugnote '{.status.lastSyncError}')"
+    [[ "$err" == *"$1"* ]] && return 0
+    sleep 1
+  done
+  die "expected lastSyncError of repo-lugnote to contain '$1', got: $err"
+}
+
+patch_target() {
+  kubectl -n argocd patch vws repo-lugnote --type=merge -p "{\"spec\":{\"target\":$1}}" >/dev/null
+}
+
+step_verify_target() {
+  log "Verifying spec.target with an ArgoCD repository credential"
+  local item_json="$WORKDIR/target-item.json" encoded
+  cat >"$item_json" <<'EOF'
+{"organizationId":null,"folderId":null,"type":1,"name":"argocd-gitea-lugnote","notes":null,"favorite":false,"reprompt":0,"login":{"username":"argocd","password":"gitea-token","totp":null,"uris":[{"match":null,"uri":"https://git.home.shdw.pw/jordan/LugNote.git"}]},"fields":[],"passwordHistory":[]}
+EOF
+  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
+  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+
+  kubectl create namespace argocd >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: repo-lugnote
+  namespace: argocd
+spec:
+  target:
+    labels:
+      argocd.argoproj.io/secret-type: repository
+  data:
+    - key: url                 # https://git.home.shdw.pw/jordan/LugNote.git
+      secretName: argocd-gitea-lugnote
+      field: uri
+    - key: username
+      secretName: argocd-gitea-lugnote
+      field: username
+    - key: password            # read-only Gitea token
+      secretName: argocd-gitea-lugnote
+      field: password
+EOF
+  # Make the operator see the item created just above.
+  kubectl -n argocd annotate --overwrite vws repo-lugnote secrets.vaultwarden.io/force-sync=1 >/dev/null
+
+  local argocd_label='{.metadata.labels.argocd\.argoproj\.io/secret-type}'
+  local managed_by='{.metadata.labels.app\.kubernetes\.io/managed-by}'
+  wait_argocd secret repo-lugnote "$argocd_label" repository
+  wait_argocd vws repo-lugnote '{.status.ready}' true
+  # ArgoCD finds its repositories with this selector.
+  [ "$(kubectl -n argocd get secret -l argocd.argoproj.io/secret-type=repository -o name)" = "secret/repo-lugnote" ] \
+    || die "ArgoCD's label selector does not find the Secret"
+  [ "$(argocd_get secret repo-lugnote '{.data.url}' | base64 -d)" = "https://git.home.shdw.pw/jordan/LugNote.git" ] || die "wrong url"
+  [ "$(argocd_get secret repo-lugnote '{.data.username}' | base64 -d)" = "argocd" ] || die "wrong username"
+  [ "$(argocd_get secret repo-lugnote '{.data.password}' | base64 -d)" = "gitea-token" ] || die "wrong password"
+  [ "$(argocd_get secret repo-lugnote '{.type}')" = "Opaque" ] || die "type is not Opaque by default"
+
+  log "Verifying that labels and annotations are added, edited, and removed, and hand-added ones survive"
+  kubectl -n argocd label secret repo-lugnote manual=keep >/dev/null
+  kubectl -n argocd annotate secret repo-lugnote manual=keep >/dev/null
+  patch_target '{"labels":{"team":"a"},"annotations":{"note":"x"}}'
+  wait_argocd secret repo-lugnote '{.metadata.labels.team}' a
+  wait_argocd secret repo-lugnote '{.metadata.annotations.note}' x
+  patch_target '{"labels":{"team":"b"}}'
+  wait_argocd secret repo-lugnote '{.metadata.labels.team}' b
+  patch_target '{"labels":{"team":null},"annotations":null}'
+  wait_argocd secret repo-lugnote '{.metadata.labels.team}' ""
+  wait_argocd secret repo-lugnote '{.metadata.annotations.note}' ""
+  [ "$(argocd_get secret repo-lugnote "$argocd_label")" = "repository" ] || die "a label still in the CR was removed"
+  [ "$(argocd_get secret repo-lugnote '{.metadata.labels.manual}')" = "keep" ] || die "hand-added label was removed"
+  [ "$(argocd_get secret repo-lugnote '{.metadata.annotations.manual}')" = "keep" ] || die "hand-added annotation was removed"
+
+  log "Verifying that a bad target fails the sync and leaves the Secret alone"
+  local uid
+  uid="$(argocd_get secret repo-lugnote '{.metadata.uid}')"
+  patch_target '{"labels":{"app.kubernetes.io/managed-by":"me"}}'
+  wait_target_error "can't be overridden"
+  patch_target '{"labels":{"app.kubernetes.io/managed-by":null,"team":"not valid!"}}'
+  wait_target_error "metadata.labels"
+  # The new type is fine, but the label isn't: the old Secret must not be deleted for it.
+  patch_target '{"type":"kubernetes.io/tls"}'
+  wait_target_error "tls.crt, tls.key"
+  patch_target '{"type":"kubernetes.io/basic-auth"}'
+  wait_target_error "metadata.labels"
+  [ "$(argocd_get secret repo-lugnote '{.metadata.uid}')" = "$uid" ] || die "a rejected target replaced the Secret"
+  [ "$(argocd_get secret repo-lugnote "$managed_by")" = "vaultwarden-operator" ] || die "managed-by label was changed"
+
+  log "Verifying that a type change recreates the Secret"
+  patch_target '{"labels":{"team":null}}'
+  wait_argocd secret repo-lugnote '{.type}' kubernetes.io/basic-auth
+  wait_argocd vws repo-lugnote '{.status.ready}' true
+  wait_argocd vws repo-lugnote '{.status.lastRecreation.reason}' \
+    'type changed from "Opaque" to "kubernetes.io/basic-auth"'
+  [ "$(argocd_get secret repo-lugnote '{.metadata.uid}')" != "$uid" ] || die "Secret was not recreated"
+  [ "$(argocd_get secret repo-lugnote "$argocd_label")" = "repository" ] || die "recreated Secret lost its target label"
+  [ "$(argocd_get secret repo-lugnote '{.metadata.labels.manual}')" = "keep" ] || die "recreated Secret lost a hand-added label"
+  [ "$(argocd_get secret repo-lugnote '{.data.password}' | base64 -d)" = "gitea-token" ] || die "recreated Secret has wrong data"
+
+  # The sync triggered by the new Secret must neither loop nor drop lastRecreation.
+  uid="$(argocd_get secret repo-lugnote '{.metadata.uid}{.metadata.resourceVersion}')"
+  sleep 5
+  [ "$(argocd_get secret repo-lugnote '{.metadata.uid}{.metadata.resourceVersion}')" = "$uid" ] || die "Secret keeps being rewritten"
+  [ -n "$(argocd_get vws repo-lugnote '{.status.lastRecreation.time}')" ] || die "status.lastRecreation was dropped"
+
+  log "Verifying that the target is applied to an adopted Secret"
+  kubectl -n argocd create secret generic repo-adopted --from-literal=theirs=x >/dev/null
+  kubectl -n argocd label secret repo-adopted manual=keep >/dev/null
+  kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: repo-adopted
+  namespace: argocd
+spec:
+  adoptExistingSecret: true
+  target:
+    labels:
+      team: a
+    type: kubernetes.io/basic-auth
+  data:
+    - key: password
+      secretName: argocd-gitea-lugnote
+EOF
+  wait_argocd secret repo-adopted '{.type}' kubernetes.io/basic-auth
+  [ "$(argocd_get secret repo-adopted '{.metadata.labels.team}')" = "a" ] || die "target label missing on adopted Secret"
+  [ "$(argocd_get secret repo-adopted '{.metadata.labels.manual}')" = "keep" ] || die "adopted Secret lost a hand-added label"
+  [ -z "$(argocd_get secret repo-adopted '{.data.theirs}')" ] || die "adopted Secret kept its old data"
+
+  kubectl -n argocd delete vws --all >/dev/null
+  log "spec.target OK"
+}
+
+# ---------------------------------------------------------------------------
 # Step: namespace access policy
 # ---------------------------------------------------------------------------
 step_verify_access_policy() {
@@ -923,6 +1081,7 @@ main() {
   step_verify_refresh_on_miss
   step_verify_force_sync
   step_verify_sources_and_ownership
+  step_verify_target
   step_verify_failover
   step_verify_api_key_auth
   step_verify_access_policy

@@ -58,7 +58,7 @@ spec:
 
 (ArgoCD defaults a repository's `type` key to `git`, so no literal value is needed.)
 
-- [ ] `spec.target.labels` and `spec.target.annotations`: maps written onto the managed
+- [x] `spec.target.labels` and `spec.target.annotations`: maps written onto the managed
       Secret on create and every sync
   - The operator owns exactly the keys it set: a key removed from the CR is removed from the
     Secret, while labels and annotations added by hand or by other controllers stay (as
@@ -71,22 +71,22 @@ spec:
     API error in `status.lastSyncError`, not a crash loop.
   - Changing only labels/annotations triggers a sync (`plan_secret` already compares
     metadata, so this should fall out; cover it with a test).
-- [ ] `spec.target.type`: the Secret `type` (default `Opaque`, as now). Secret types are
+- [x] `spec.target.type`: the Secret `type` (default `Opaque`, as now). Secret types are
       immutable, so a change means delete and recreate; report that in status. Validate
       that the data keys satisfy the type (e.g. `kubernetes.io/dockerconfigjson` needs
       `.dockerconfigjson`, `kubernetes.io/tls` needs `tls.crt` and `tls.key`) before
       touching the Secret.
-- [ ] Adoption (`adoptExistingSecret`, new in this release) applies `target` to the adopted Secret too
-- [ ] README: a `target` section with the ArgoCD repository example above
-- [ ] e2e: a CR with `target.labels`, then edit and remove a label and check that a
+- [x] Adoption (`adoptExistingSecret`, new in this release) applies `target` to the adopted Secret too
+- [x] README: a `target` section with the ArgoCD repository example above
+- [x] e2e: a CR with `target.labels`, then edit and remove a label and check that a
       hand-added label survives; a `type` change recreates the Secret
 
 Release:
 
 - [x] Version bump to 0.5.0 (`Cargo.toml`, `Cargo.lock`, `Chart.yaml`)
 - [x] README upgrade notes for every breaking change above
-- [ ] CRD regenerated and the Helm copy in `charts/vaultwarden-operator/templates/crd.yaml` synced
-- [ ] Full `scripts/e2e-test.sh` run passes (without `--fast`)
+- [x] CRD regenerated and the Helm copy in `charts/vaultwarden-operator/templates/crd.yaml` synced
+- [x] Full `scripts/e2e-test.sh` run passes (without `--fast`)
 
 ## 1.0.0: stable API
 

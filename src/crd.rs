@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,33 @@ impl VaultwardenSecretDataItem {
     }
 }
 
+/// Labels, annotations, and type of the managed Secret.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SecretTarget {
+    /// Labels to set on the Secret. Removing one here removes it from the Secret;
+    /// labels set by others are kept. `app.kubernetes.io/managed-by` is reserved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Annotations to set on the Secret. Removing one here removes it from the
+    /// Secret; annotations set by others are kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
+    /// Type of the Secret. Defaults to `Opaque`. Kubernetes doesn't allow changing
+    /// the type of a Secret, so a change deletes and recreates it.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
+}
+
+impl SecretTarget {
+    /// Effective Secret type. An empty string is treated as unset.
+    pub fn secret_type(&self) -> &str {
+        self.type_
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Opaque")
+    }
+}
+
 /// VaultwardenSecret syncs secrets from Vaultwarden into a Kubernetes Secret.
 ///
 /// Create a VaultwardenSecret to have the operator pull the listed vault items
@@ -114,6 +143,9 @@ pub struct VaultwardenSecretSpec {
     /// When false (the default), the sync fails instead.
     #[serde(rename = "adoptExistingSecret", default)]
     pub adopt_existing_secret: bool,
+    /// Labels, annotations, and type of the managed Secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SecretTarget>,
     /// List of Vaultwarden items to fetch.
     pub data: Vec<VaultwardenSecretDataItem>,
 }
@@ -142,6 +174,15 @@ pub struct StatusCondition {
     pub last_transition_time: String,
 }
 
+/// Records that the managed Secret was deleted and recreated.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SecretRecreation {
+    /// When the Secret was recreated (RFC3339).
+    pub time: String,
+    /// Why it had to be recreated.
+    pub reason: String,
+}
+
 /// VaultwardenSecretStatus reflects the observed state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct VaultwardenSecretStatus {
@@ -164,6 +205,14 @@ pub struct VaultwardenSecretStatus {
     /// Latest available observations of the resource state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<StatusCondition>,
+    /// The last time the managed Secret was deleted and recreated, which a change of
+    /// `spec.target.type` requires.
+    #[serde(
+        rename = "lastRecreation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_recreation: Option<SecretRecreation>,
 }
 
 #[cfg(test)]
@@ -260,5 +309,25 @@ mod tests {
             serde_yaml::from_str("data:\n- key: a\n  secretName: item-a\n").expect("valid spec");
         assert_eq!(spec.default_vault, None);
         assert!(!spec.adopt_existing_secret);
+        assert!(spec.target.is_none());
+    }
+
+    #[test]
+    fn test_spec_target() {
+        let spec: VaultwardenSecretSpec = serde_yaml::from_str(
+            "target:\n  labels:\n    a: b\n  annotations:\n    c: d\n  type: kubernetes.io/tls\ndata: []\n",
+        )
+        .expect("valid spec yaml");
+        let target = spec.target.unwrap();
+        assert_eq!(target.labels["a"], "b");
+        assert_eq!(target.annotations["c"], "d");
+        assert_eq!(target.secret_type(), "kubernetes.io/tls");
+    }
+
+    #[test]
+    fn test_target_type_defaults_to_opaque() {
+        assert_eq!(SecretTarget::default().secret_type(), "Opaque");
+        let empty: SecretTarget = serde_yaml::from_str("type: \"\"").unwrap();
+        assert_eq!(empty.secret_type(), "Opaque");
     }
 }

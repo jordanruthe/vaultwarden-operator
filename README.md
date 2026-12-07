@@ -67,13 +67,68 @@ same map as JSON. The operator refuses to start if it is invalid.
 ### Managed Secret
 
 The operator replaces the `Secret`'s data as a whole, so keys you remove from the CR, or add to the
-`Secret` by hand, disappear. Other labels and annotations are kept.
+`Secret` by hand, disappear. Labels and annotations set by others are kept; to set your own, see
+[Labels, annotations, and type](#labels-annotations-and-type).
 
 If a `Secret` with the same name already exists and doesn't belong to the CR, the sync fails. Set
 `spec.adoptExistingSecret: true` to take it over: its data is replaced, and it is deleted along with
 the CR. A `Secret` managed by another controller is never taken over.
 
-> **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, and `adoptExistingSecret`.
+### Labels, annotations, and type
+
+`spec.target` sets the labels, annotations, and type of the managed `Secret`. For example, ArgoCD only
+reads repository credentials from Secrets with a certain label:
+
+```yaml
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: repo-my-app
+  namespace: argocd
+spec:
+  target:
+    labels:
+      argocd.argoproj.io/secret-type: repository
+  data:
+    - key: url                 # https://git.example.com/me/my-app.git
+      secretName: argocd-my-app
+      field: uri
+    - key: username
+      secretName: argocd-my-app
+      field: username
+    - key: password            # read-only access token
+      secretName: argocd-my-app
+      field: password
+```
+
+The item's first URI must be the repository URL that the ArgoCD `Application` uses. ArgoCD assumes a Git
+repository when the `Secret` has no `type` key.
+
+**`target.labels` and `target.annotations`** are written on every sync. Removing one from the CR removes
+it from the `Secret`; labels and annotations added by hand or by other controllers stay. The operator
+records the keys it set in the `secrets.vaultwarden.io/applied-metadata` annotation, so leave that one
+alone. `app.kubernetes.io/managed-by` belongs to the operator, and a CR that sets it fails. If Kubernetes
+rejects a label or annotation, its error is in `status.lastSyncError` and the `Secret` is left unchanged.
+
+**`target.type`** defaults to `Opaque`. The built-in types need certain keys in `spec.data`:
+
+| Type | Required keys |
+|---|---|
+| `kubernetes.io/dockerconfigjson` | `.dockerconfigjson` |
+| `kubernetes.io/dockercfg` | `.dockercfg` |
+| `kubernetes.io/tls` | `tls.crt` and `tls.key` |
+| `kubernetes.io/ssh-auth` | `ssh-privatekey` |
+| `kubernetes.io/basic-auth` | `username` or `password` |
+
+If a key is missing, the sync fails and the `Secret` is left unchanged.
+`kubernetes.io/service-account-token` is not supported, because Kubernetes writes the data of those Secrets.
+
+Kubernetes doesn't allow changing a Secret's type, so the operator **deletes and recreates** the `Secret`
+when the type changes, and records it in `status.lastRecreation`. The `Secret` is missing for a moment in
+between. Labels and annotations set by others are carried over. This also applies to a `Secret` taken over
+with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
+
+> **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, `adoptExistingSecret`, and `target`.
 
 #### Upgrading to 0.5.0
 

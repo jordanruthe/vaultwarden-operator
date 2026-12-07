@@ -5,6 +5,7 @@
 //! - Finalizer for clean deletion
 //! - All-or-nothing vault fetch → no partial Secret writes
 //! - Only Secrets owned by the CR are written, and their data is replaced as a whole
+//! - `spec.target` labels and annotations are tracked, so only those are ever removed
 //! - `Ready` / `SyncFailed` status conditions
 //! - Per-CR `spec.syncInterval` requeue
 
@@ -20,20 +21,24 @@ use k8s_openapi::{
     api::core::v1::Secret, apimachinery::pkg::apis::meta::v1::OwnerReference, ByteString,
 };
 use kube::{
-    api::{Api, Patch, PatchParams, PostParams},
+    api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions},
     runtime::{
         controller::Action,
         finalizer::{finalizer, Event as FinalizerEvent},
     },
     Client, Resource, ResourceExt,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    crd::{StatusCondition, VaultwardenSecret, VaultwardenSecretSpec, VaultwardenSecretStatus},
+    crd::{
+        SecretRecreation, SecretTarget, StatusCondition, VaultwardenSecret, VaultwardenSecretSpec,
+        VaultwardenSecretStatus,
+    },
     duration::parse_duration,
     policy::AccessPolicy,
     vault::{SecretRequest, SecretSource, VaultClient, VaultError},
@@ -50,6 +55,10 @@ const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// `kubectl annotate vws <name> secrets.vaultwarden.io/force-sync=1`.
 /// The value is ignored; the operator removes the annotation once handled.
 pub const FORCE_SYNC_ANNOTATION: &str = "secrets.vaultwarden.io/force-sync";
+
+/// Annotation on the managed Secret recording which label and annotation keys came from
+/// `spec.target` (see `AppliedMetadata`), so that dropping one from the CR removes it.
+const APPLIED_METADATA_ANNOTATION: &str = "secrets.vaultwarden.io/applied-metadata";
 
 const CONDITION_READY: &str = "Ready";
 const CONDITION_SYNC_FAILED: &str = "SyncFailed";
@@ -159,8 +168,10 @@ async fn sync_once(
         }
     };
 
-    // Build vault lookup requests from the spec.
-    let requests = match build_requests(&vws.spec, &ns, &ctx.policy) {
+    // Validate the target and build vault lookup requests from the spec.
+    let requests = match validate_target(&vws.spec)
+        .and_then(|()| build_requests(&vws.spec, &ns, &ctx.policy))
+    {
         Ok(r) => r,
         Err(msg) => {
             warn!(vws = %name, "invalid spec: {msg}");
@@ -191,12 +202,14 @@ async fn sync_once(
     // Create or replace the managed Secret.
     let secrets_api: Api<Secret> = Api::namespaced(ctx.client.clone(), &ns);
     let owner_ref = vws.controller_owner_ref(&()).unwrap();
+    let target = vws.spec.target.clone().unwrap_or_default();
     let plan = plan_secret(
         secrets_api.get_opt(&name).await?,
         &name,
         &ns,
         &owner_ref,
         secret_data,
+        &target,
         vws.spec.adopt_existing_secret,
     );
     let written = match plan {
@@ -215,6 +228,14 @@ async fn sync_once(
                 .await
                 .map(|_| ())
         }
+        Ok(SecretPlan::Recreate {
+            secret,
+            replaces,
+            reason,
+        }) => {
+            info!(vws = %name, ns = %ns, "recreating managed Secret: {reason}");
+            recreate_secret(vws, ctx, &secrets_api, &secret, replaces, reason).await
+        }
         Err(conflict) => {
             warn!(vws = %name, ns = %ns, "{conflict}");
             set_failed_status(vws, ctx, &conflict.to_string()).await?;
@@ -230,6 +251,13 @@ async fn sync_once(
             debug!(vws = %name, ns = %ns, "Secret changed concurrently; retrying");
             return Ok(Action::requeue(SHORT_REQUEUE));
         }
+        // Rejected, e.g. an invalid label. Retrying sooner won't help; the CR must change.
+        Err(kube::Error::Api(e)) if is_rejection(e.code) => {
+            let msg = format!("failed to write Secret {name:?}: {}", e.message);
+            warn!(vws = %name, ns = %ns, "{msg}");
+            set_failed_status(vws, ctx, &msg).await?;
+            return Ok(Action::requeue(interval));
+        }
         other => other?,
     }
 
@@ -240,11 +268,71 @@ async fn sync_once(
     Ok(Action::requeue(interval))
 }
 
+/// Whether an API status code means the request itself was refused: malformed,
+/// forbidden (RBAC or admission), or invalid.
+fn is_rejection(code: u16) -> bool {
+    matches!(code, 400 | 403 | 422)
+}
+
+/// Delete the managed Secret and create `secret` in its place.
+async fn recreate_secret(
+    vws: &VaultwardenSecret,
+    ctx: &Context,
+    secrets_api: &Api<Secret>,
+    secret: &Secret,
+    replaces: Preconditions,
+    reason: String,
+) -> Result<(), kube::Error> {
+    let name = vws.name_any();
+
+    // Have the API server validate the new Secret while the old one still exists, so a
+    // rejected Secret doesn't cost us the working one. A valid one gets as far as 409
+    // (already exists).
+    let dry_run = PostParams {
+        dry_run: true,
+        ..Default::default()
+    };
+    match secrets_api.create(&dry_run, secret).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(e)) if e.code == 409 => {}
+        Err(e) => return Err(e),
+    }
+
+    let delete = DeleteParams {
+        preconditions: Some(replaces),
+        ..Default::default()
+    };
+    secrets_api.delete(&name, &delete).await?;
+    // If this fails, the deletion's watch event triggers another sync, which creates it.
+    let created = secrets_api.create(&PostParams::default(), secret).await;
+
+    let recreation = SecretRecreation {
+        time: Utc::now().to_rfc3339(),
+        reason,
+    };
+    // Other status writes leave the field out, and a merge patch then keeps it.
+    let ns = vws.namespace().unwrap_or_else(|| "default".to_string());
+    Api::<VaultwardenSecret>::namespaced(ctx.client.clone(), &ns)
+        .patch_status(
+            &name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": { "lastRecreation": recreation } })),
+        )
+        .await?;
+    created.map(|_| ())
+}
+
 /// What to do with the managed Secret.
 #[derive(Debug)]
 enum SecretPlan {
     Create(Secret),
     Replace(Secret),
+    /// Delete the Secret matching `replaces`, then create `secret`.
+    Recreate {
+        secret: Secret,
+        replaces: Preconditions,
+        reason: String,
+    },
     Unchanged,
 }
 
@@ -257,31 +345,83 @@ enum SecretConflict {
     Terminating(String),
 }
 
-/// Decide how to bring the managed Secret to exactly `data`.
+/// Keys from `spec.target` that were last written to the managed Secret, stored as JSON
+/// in `APPLIED_METADATA_ANNOTATION`.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct AppliedMetadata {
+    labels: Vec<String>,
+    annotations: Vec<String>,
+}
+
+/// Bring the metadata of `secret` in line with `target`: set its labels and annotations,
+/// and remove those an earlier sync set that are no longer wanted. All others are kept.
+fn apply_target_metadata(secret: &mut Secret, target: &SecretTarget) {
+    // An unreadable record counts as empty: better to leave a key behind than to
+    // remove one that isn't ours.
+    let previous: AppliedMetadata = secret
+        .annotations()
+        .get(APPLIED_METADATA_ANNOTATION)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let applied = AppliedMetadata {
+        labels: target.labels.keys().cloned().collect(),
+        annotations: target.annotations.keys().cloned().collect(),
+    };
+
+    let labels = secret.labels_mut();
+    labels.retain(|k, _| !previous.labels.contains(k));
+    labels.extend(target.labels.clone());
+    // Last, so that nothing above can change it.
+    labels.insert(MANAGED_BY_KEY.to_string(), MANAGED_BY_LABEL.to_string());
+
+    let annotations = secret.annotations_mut();
+    annotations.retain(|k, _| !previous.annotations.contains(k));
+    annotations.extend(target.annotations.clone());
+    if applied == AppliedMetadata::default() {
+        annotations.remove(APPLIED_METADATA_ANNOTATION);
+    } else {
+        annotations.insert(
+            APPLIED_METADATA_ANNOTATION.to_string(),
+            serde_json::to_string(&applied).expect("key lists serialize"),
+        );
+    }
+    // The API server omits empty maps; match it, or the Secret would always look changed.
+    if annotations.is_empty() {
+        secret.metadata.annotations = None;
+    }
+}
+
+/// Decide how to bring the managed Secret to exactly `data`, with the labels,
+/// annotations, and type from `target`.
 ///
 /// `data` is replaced as a whole, so keys removed from the CR disappear no matter which
-/// operator version or field manager wrote them. Other labels, annotations, and the
-/// (immutable) type of an existing Secret are kept.
+/// operator version or field manager wrote them. Labels and annotations that didn't come
+/// from `target` are kept, even when a type change means recreating the Secret.
 fn plan_secret(
     existing: Option<Secret>,
     name: &str,
     namespace: &str,
     owner: &OwnerReference,
     data: BTreeMap<String, ByteString>,
+    target: &SecretTarget,
     adopt: bool,
 ) -> Result<SecretPlan, SecretConflict> {
-    let Some(existing) = existing else {
+    let new_secret = |data| {
         let mut secret = Secret {
             data: Some(data),
-            type_: Some("Opaque".to_string()),
+            type_: Some(target.secret_type().to_string()),
             ..Default::default()
         };
         secret.metadata.name = Some(name.to_string());
         secret.metadata.namespace = Some(namespace.to_string());
-        secret.metadata.owner_references = Some(vec![owner.clone()]);
         secret
-            .labels_mut()
-            .insert(MANAGED_BY_KEY.to_string(), MANAGED_BY_LABEL.to_string());
+    };
+
+    let Some(existing) = existing else {
+        let mut secret = new_secret(data);
+        secret.metadata.owner_references = Some(vec![owner.clone()]);
+        apply_target_metadata(&mut secret, target);
         return Ok(SecretPlan::Create(secret));
     };
 
@@ -321,10 +461,29 @@ fn plan_secret(
         }
     }
 
+    apply_target_metadata(&mut desired, target);
+
+    let old_type = existing.type_.as_deref().unwrap_or("Opaque");
+    if old_type != target.secret_type() {
+        let mut secret = new_secret(data);
+        secret.metadata.labels = desired.metadata.labels;
+        secret.metadata.annotations = desired.metadata.annotations;
+        secret.metadata.owner_references = desired.metadata.owner_references;
+        return Ok(SecretPlan::Recreate {
+            secret,
+            reason: format!(
+                "type changed from {old_type:?} to {:?}",
+                target.secret_type()
+            ),
+            // Only delete the Secret that was checked above.
+            replaces: Preconditions {
+                uid: existing.metadata.uid,
+                resource_version: existing.metadata.resource_version,
+            },
+        });
+    }
+
     desired.data = Some(data);
-    desired
-        .labels_mut()
-        .insert(MANAGED_BY_KEY.to_string(), MANAGED_BY_LABEL.to_string());
 
     // The API server omits empty maps, so compare `data` by content.
     let same_data =
@@ -403,6 +562,7 @@ async fn set_ready_status(
         last_sync_error: String::new(),
         observed_generation: Some(generation),
         conditions,
+        last_recreation: None, // left as is, see `recreate_secret`
     };
 
     patch_status(ctx, &ns, &name, status).await
@@ -453,6 +613,7 @@ async fn set_failed_status(
         last_sync_error: msg.to_string(),
         observed_generation: Some(generation),
         conditions,
+        last_recreation: None, // left as is, see `recreate_secret`
     };
 
     patch_status(ctx, &ns, &name, status).await
@@ -503,6 +664,56 @@ fn upsert_condition(conditions: &mut Vec<StatusCondition>, new: StatusCondition)
 // ---------------------------------------------------------------------------
 // Interval parsing
 // ---------------------------------------------------------------------------
+
+/// Check `spec.target` before anything is fetched or written.
+///
+/// Covers what the API server can't know (reserved keys) and the data keys each built-in
+/// Secret type requires. Label and annotation syntax is left to the API server.
+/// `Err` carries a user-facing validation message.
+fn validate_target(spec: &VaultwardenSecretSpec) -> Result<(), String> {
+    let Some(target) = &spec.target else {
+        return Ok(());
+    };
+    if target.labels.contains_key(MANAGED_BY_KEY) {
+        return Err(format!(
+            "spec.target.labels: {MANAGED_BY_KEY:?} is set by the operator and can't be overridden"
+        ));
+    }
+    if target.annotations.contains_key(APPLIED_METADATA_ANNOTATION) {
+        return Err(format!(
+            "spec.target.annotations: {APPLIED_METADATA_ANNOTATION:?} is reserved for the operator"
+        ));
+    }
+
+    let secret_type = target.secret_type();
+    let has = |key: &str| spec.data.iter().any(|item| item.key == key);
+    let required: &[&str] = match secret_type {
+        "kubernetes.io/dockerconfigjson" => &[".dockerconfigjson"],
+        "kubernetes.io/dockercfg" => &[".dockercfg"],
+        "kubernetes.io/tls" => &["tls.crt", "tls.key"],
+        "kubernetes.io/ssh-auth" => &["ssh-privatekey"],
+        "kubernetes.io/basic-auth" if !has("username") && !has("password") => {
+            return Err(format!(
+                "spec.target.type {secret_type:?} needs a \"username\" or \"password\" key in spec.data"
+            ));
+        }
+        // Kubernetes fills in the data itself and would fight the operator over it.
+        "kubernetes.io/service-account-token" => {
+            return Err(format!(
+                "spec.target.type {secret_type:?} is not supported: Kubernetes writes its data"
+            ));
+        }
+        _ => &[],
+    };
+    let missing: Vec<&str> = required.iter().copied().filter(|k| !has(k)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "spec.target.type {secret_type:?} needs these keys in spec.data: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
 
 /// Build vault lookup requests from the spec.
 ///
@@ -763,6 +974,40 @@ mod tests {
         owner("VaultwardenSecret", "app", "uid-1")
     }
 
+    /// `plan_secret` for the CR `app`, without a target.
+    fn plan_secret(
+        existing: Option<Secret>,
+        name: &str,
+        namespace: &str,
+        owner: &OwnerReference,
+        data: BTreeMap<String, ByteString>,
+        adopt: bool,
+    ) -> Result<SecretPlan, SecretConflict> {
+        let target = SecretTarget::default();
+        super::plan_secret(existing, name, namespace, owner, data, &target, adopt)
+    }
+
+    /// `plan_secret` for the CR `app` with fixed data and the given target.
+    fn plan_target(existing: Option<Secret>, target: &str, adopt: bool) -> SecretPlan {
+        let target: SecretTarget = serde_yaml::from_str(target).expect("valid target yaml");
+        let data = data(&[("username", "u")]);
+        super::plan_secret(existing, "app", "ns", &me(), data, &target, adopt).unwrap()
+    }
+
+    fn created_with_target(target: &str) -> Secret {
+        match plan_target(None, target, false) {
+            SecretPlan::Create(s) => s,
+            other => panic!("expected Create, got {other:?}"),
+        }
+    }
+
+    fn replaced(plan: SecretPlan) -> Secret {
+        match plan {
+            SecretPlan::Replace(s) => s,
+            other => panic!("expected Replace, got {other:?}"),
+        }
+    }
+
     fn created(pairs: &[(&str, &str)]) -> Secret {
         match plan_secret(None, "app", "ns", &me(), data(pairs), false).unwrap() {
             SecretPlan::Create(s) => s,
@@ -871,6 +1116,200 @@ mod tests {
     }
 
     #[test]
+    fn test_target_applied_on_create_then_unchanged() {
+        let target = "{labels: {team: a}, annotations: {note: b}, type: kubernetes.io/basic-auth}";
+        let s = created_with_target(target);
+        assert_eq!(s.labels()["team"], "a");
+        assert_eq!(s.labels()[MANAGED_BY_KEY], MANAGED_BY_LABEL);
+        assert_eq!(s.annotations()["note"], "b");
+        assert_eq!(s.type_.as_deref(), Some("kubernetes.io/basic-auth"));
+        assert!(matches!(
+            plan_target(Some(s), target, false),
+            SecretPlan::Unchanged
+        ));
+    }
+
+    #[test]
+    fn test_target_metadata_only_change_triggers_replace() {
+        let s = created_with_target("labels: {team: a}");
+        let s = replaced(plan_target(Some(s), "labels: {team: b}", false));
+        assert_eq!(s.labels()["team"], "b");
+
+        let s = replaced(plan_target(
+            Some(s),
+            "{labels: {team: b}, annotations: {note: x}}",
+            false,
+        ));
+        assert_eq!(s.annotations()["note"], "x");
+    }
+
+    #[test]
+    fn test_target_removes_only_keys_it_applied() {
+        let mut s = created_with_target("{labels: {a: '1', b: '2'}, annotations: {c: '3'}}");
+        s.labels_mut().insert("manual".into(), "x".into());
+        s.annotations_mut().insert("manual".into(), "y".into());
+
+        let s = replaced(plan_target(Some(s), "labels: {b: '2'}", false));
+        assert!(!s.labels().contains_key("a"));
+        assert_eq!(s.labels()["b"], "2");
+        assert_eq!(s.labels()["manual"], "x");
+        assert!(!s.annotations().contains_key("c"));
+        assert_eq!(s.annotations()["manual"], "y");
+
+        // Dropping the whole target also drops the record of applied keys.
+        let mut s = replaced(plan_target(Some(s), "{}", false));
+        assert!(!s.labels().contains_key("b"));
+        assert_eq!(s.labels()["manual"], "x");
+        assert_eq!(s.annotations().len(), 1);
+
+        // Without any annotations left, the Secret must not look changed forever.
+        s.metadata.annotations = None;
+        assert!(matches!(
+            plan_target(Some(s), "{}", false),
+            SecretPlan::Unchanged
+        ));
+    }
+
+    #[test]
+    fn test_target_tampered_record_cannot_remove_managed_by() {
+        let mut s = created_with_target("labels: {a: '1'}");
+        s.annotations_mut().insert(
+            APPLIED_METADATA_ANNOTATION.into(),
+            format!(r#"{{"labels":["{MANAGED_BY_KEY}"]}}"#),
+        );
+        let s = replaced(plan_target(Some(s), "labels: {a: '1'}", false));
+        assert_eq!(s.labels()[MANAGED_BY_KEY], MANAGED_BY_LABEL);
+
+        let mut s = created_with_target("labels: {a: '1'}");
+        s.annotations_mut()
+            .insert(APPLIED_METADATA_ANNOTATION.into(), "not json".into());
+        let s = replaced(plan_target(Some(s), "{}", false));
+        assert_eq!(s.labels()["a"], "1");
+    }
+
+    #[test]
+    fn test_target_type_change_recreates_and_keeps_foreign_metadata() {
+        let mut s = created_with_target("labels: {a: '1'}");
+        s.metadata.uid = Some("secret-uid".into());
+        s.metadata.resource_version = Some("42".into());
+        s.labels_mut().insert("manual".into(), "x".into());
+
+        let plan = plan_target(Some(s), "type: kubernetes.io/basic-auth", false);
+        let SecretPlan::Recreate {
+            secret,
+            replaces,
+            reason,
+        } = plan
+        else {
+            panic!("expected Recreate, got {plan:?}");
+        };
+        assert_eq!(secret.type_.as_deref(), Some("kubernetes.io/basic-auth"));
+        assert_eq!(secret.data, Some(data(&[("username", "u")])));
+        assert_eq!(secret.metadata.owner_references, Some(vec![me()]));
+        assert_eq!(secret.labels()["manual"], "x");
+        assert!(!secret.labels().contains_key("a"));
+        // Server-set fields must be absent, or the create would be rejected.
+        assert_eq!(secret.metadata.uid, None);
+        assert_eq!(secret.metadata.resource_version, None);
+        assert_eq!(replaces.uid.as_deref(), Some("secret-uid"));
+        assert_eq!(replaces.resource_version.as_deref(), Some("42"));
+        assert!(reason.contains("Opaque") && reason.contains("basic-auth"));
+
+        // Dropping the type goes back to Opaque.
+        assert!(matches!(
+            plan_target(Some(secret), "{}", false),
+            SecretPlan::Recreate { .. }
+        ));
+    }
+
+    #[test]
+    fn test_target_applied_on_adoption() {
+        let mut existing = created(&[("theirs", "1")]);
+        existing.metadata.owner_references = None;
+        existing.metadata.labels = Some([("manual".to_string(), "x".to_string())].into());
+
+        let s = replaced(plan_target(
+            Some(existing.clone()),
+            "{labels: {a: '1'}, annotations: {b: '2'}}",
+            true,
+        ));
+        assert_eq!(s.labels()["a"], "1");
+        assert_eq!(s.labels()["manual"], "x");
+        assert_eq!(s.annotations()["b"], "2");
+        assert_eq!(s.metadata.owner_references, Some(vec![me()]));
+
+        let plan = plan_target(Some(existing), "type: kubernetes.io/basic-auth", true);
+        let SecretPlan::Recreate { secret, .. } = plan else {
+            panic!("expected Recreate, got {plan:?}");
+        };
+        assert_eq!(secret.metadata.owner_references, Some(vec![me()]));
+    }
+
+    #[test]
+    fn test_target_type_change_needs_ownership() {
+        let mut existing = created(&[("theirs", "1")]);
+        existing.metadata.owner_references = None;
+        let target: SecretTarget = serde_yaml::from_str("type: example.com/x").unwrap();
+        let plan = super::plan_secret(
+            Some(existing),
+            "app",
+            "ns",
+            &me(),
+            data(&[]),
+            &target,
+            false,
+        );
+        assert!(matches!(plan, Err(SecretConflict::NotOwned(_))));
+    }
+
+    /// `validate_target` for a target and the given data keys.
+    fn validate(target: &str, keys: &[&str]) -> Result<(), String> {
+        let items: Vec<_> = keys
+            .iter()
+            .map(|k| json!({ "key": k, "secretName": "i" }))
+            .collect();
+        let target: serde_json::Value = serde_yaml::from_str(target).unwrap();
+        let spec = serde_json::from_value(json!({ "target": target, "data": items })).unwrap();
+        validate_target(&spec)
+    }
+
+    #[test]
+    fn test_validate_target_reserved_keys() {
+        let err = validate(&format!("labels: {{{MANAGED_BY_KEY}: me}}"), &[]).unwrap_err();
+        assert!(err.contains(MANAGED_BY_KEY), "{err}");
+        let reserved = format!("annotations: {{{APPLIED_METADATA_ANNOTATION}: x}}");
+        assert!(validate(&reserved, &[]).is_err());
+        assert!(validate("labels: {argocd.argoproj.io/secret-type: repository}", &[]).is_ok());
+    }
+
+    #[test]
+    fn test_validate_target_type_needs_its_keys() {
+        let check = |t: &str, keys: &[&str]| validate(&format!("type: {t}"), keys);
+
+        let err = check("kubernetes.io/tls", &["tls.crt"]).unwrap_err();
+        assert!(err.contains("tls.key") && !err.contains("tls.crt"), "{err}");
+        assert!(check("kubernetes.io/tls", &["tls.crt", "tls.key", "ca.crt"]).is_ok());
+        assert!(check("kubernetes.io/dockerconfigjson", &["config"]).is_err());
+        assert!(check("kubernetes.io/dockerconfigjson", &[".dockerconfigjson"]).is_ok());
+        assert!(check("kubernetes.io/dockercfg", &[]).is_err());
+        assert!(check("kubernetes.io/ssh-auth", &["key"]).is_err());
+        assert!(check("kubernetes.io/ssh-auth", &["ssh-privatekey"]).is_ok());
+        assert!(check("kubernetes.io/basic-auth", &["user"]).is_err());
+        assert!(check("kubernetes.io/basic-auth", &["password"]).is_ok());
+        assert!(check("kubernetes.io/service-account-token", &["token"]).is_err());
+        assert!(check("example.com/anything", &[]).is_ok());
+    }
+
+    #[test]
+    fn test_status_patch_leaves_last_recreation_alone() {
+        let patch = status_patch(&VaultwardenSecretStatus::default());
+        assert!(!patch["status"]
+            .as_object()
+            .unwrap()
+            .contains_key("lastRecreation"));
+    }
+
+    #[test]
     fn test_build_requests_legacy_field() {
         let s = spec("data:\n- key: a\n  vaultwardenSecret: legacy-item\n");
         let reqs = build_requests(&s).unwrap();
@@ -911,6 +1350,7 @@ mod tests {
             last_sync_error: String::new(),
             observed_generation: Some(1),
             conditions: vec![],
+            last_recreation: None,
         };
         let patch = status_patch(&status);
         assert_eq!(patch["status"]["lastSyncError"], serde_json::Value::Null);
@@ -924,6 +1364,7 @@ mod tests {
             last_sync_error: "boom".to_string(),
             observed_generation: Some(1),
             conditions: vec![],
+            last_recreation: None,
         };
         let patch = status_patch(&status);
         assert_eq!(patch["status"]["lastSyncError"], json!("boom"));
