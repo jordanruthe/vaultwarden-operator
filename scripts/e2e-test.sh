@@ -4,7 +4,8 @@
 # (replicaCount=2), and verifies:
 #   1. the happy path (reconcile produces the expected Secret) using
 #      password auth (VAULTWARDEN_EMAIL/PASSWORD), covering both the
-#      `secretName` field and its deprecated `vaultwardenSecret` alias
+#      `secretName` field and its deprecated `vaultwardenSecret` alias, plus
+#      `field: username` / `field: password` selection from one item
 #   2. vault (organization) scoping: an org and a same-named personal item
 #      with different values are seeded; a CR using `defaultVault`
 #      (case-insensitively) and a per-entry `vault` override must resolve the
@@ -23,12 +24,16 @@
 #      reconciliation resumes under the new leader)
 #   7. API-key auth: fetches a personal API key for the test account and
 #      restarts the operator with VAULTWARDEN_CLIENT_ID/CLIENT_SECRET wired
-#      in (the chart's `extraEnv` mechanism), confirming it still
+#      in (the chart picks them up from the credentials Secret), confirming it still
 #      authenticates and reconciles
 #   8. the RBAC-gap failure mode: if the `leases` ClusterRole rule is missing,
 #      every pod passes health probes but never reconciles (silent stall) --
 #      this documents the symptom to watch for if RBAC lags the image during
 #      a real rollout.
+#
+#   9. value sources (`notes`, `uri`, `customField`), full-name matching, removal of
+#      keys dropped from the CR, and refusing/adopting a pre-existing Secret
+#  10. the namespace access policy: an unscoped CR is denied, an allowed one syncs
 #
 # Nothing here touches any real/production cluster or Vaultwarden instance;
 # everything is created in and torn down with a dedicated kind cluster.
@@ -324,6 +329,13 @@ spec:
     # Legacy spelling must keep working (deprecated alias for secretName).
     - key: password_legacy
       vaultwardenSecret: test-secret
+    # One vault item supplying both halves of a credential pair.
+    - key: field_username
+      secretName: test-secret
+      field: username
+    - key: field_password
+      secretName: test-secret
+      field: password
 EOF
 }
 
@@ -352,7 +364,13 @@ step_verify_happy_path() {
   # The legacy vaultwardenSecret spelling must resolve to the same item.
   value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.password_legacy}' | base64 -d)"
   [ "$value" = "s3cr3t-value-123" ] || die "unexpected legacy-field secret value: $value"
-  log "happy path OK (secretName and legacy vaultwardenSecret both match seeded vault item)"
+
+  # Explicit `field` selection reads both login fields of the same item.
+  value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.field_username}' | base64 -d)"
+  [ "$value" = "myuser" ] || die "unexpected value for field: username: $value"
+  value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.field_password}' | base64 -d)"
+  [ "$value" = "s3cr3t-value-123" ] || die "unexpected value for field: password: $value"
+  log "happy path OK (secretName, legacy vaultwardenSecret, and field selection match seeded vault item)"
 }
 
 # ---------------------------------------------------------------------------
@@ -657,6 +675,127 @@ step_verify_failover() {
 }
 
 # ---------------------------------------------------------------------------
+# Step: value sources, exact matching, and managed-Secret ownership
+# ---------------------------------------------------------------------------
+# Prints one decoded key of a Secret in app-test (empty if absent).
+secret_value() {
+  kubectl -n app-test get secret "$1" -o "jsonpath={.data.$2}" 2>/dev/null | base64 -d 2>/dev/null || true
+}
+
+# Waits until the CR's lastSyncError contains the given text.
+wait_sync_error() {
+  local err=""
+  for _ in $(seq 1 60); do
+    err="$(kubectl -n app-test get vaultwardensecret "$1" -o jsonpath='{.status.lastSyncError}' 2>/dev/null || true)"
+    [[ "$err" == *"$2"* ]] && return 0
+    sleep 1
+  done
+  die "expected lastSyncError of $1 to contain '$2', got: $err"
+}
+
+# Waits until a key of a Secret in app-test has the given value.
+wait_secret_value() {
+  local value=""
+  for _ in $(seq 1 60); do
+    value="$(secret_value "$1" "$2")"
+    [ "$value" = "$3" ] && return 0
+    sleep 1
+  done
+  die "expected key $2 of Secret $1 to be '$3', got: '$value'"
+}
+
+step_verify_sources_and_ownership() {
+  log "Verifying notes/uri/customField sources"
+  local item_json="$WORKDIR/sources-item.json" encoded
+  cat >"$item_json" <<'EOF'
+{"organizationId":null,"folderId":null,"type":1,"name":"sources-secret-full","notes":"line 1\nline 2","favorite":false,"reprompt":0,"login":{"username":"srcuser","password":"srcpass","totp":null,"uris":[{"match":null,"uri":"https://s3.example.com"}]},"fields":[{"name":"bucket","value":"backups","type":0}],"passwordHistory":[]}
+EOF
+  encoded="$(NODE_TLS_REJECT_UNAUTHORIZED=0 bw encode <"$item_json")"
+  NODE_TLS_REJECT_UNAUTHORIZED=0 bw create item "$encoded" >/dev/null
+
+  # A Secret the CR doesn't own must survive until adoption is requested.
+  kubectl -n app-test create secret generic test-sources --from-literal=theirs=keep-me >/dev/null
+
+  # The annotation makes the first sync see the item created just above.
+  kubectl apply -n app-test -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: test-sources
+  namespace: app-test
+  annotations:
+    secrets.vaultwarden.io/force-sync: "1"
+spec:
+  data:
+    - key: notes
+      secretName: sources-secret-full
+      field: notes
+    - key: uri
+      secretName: sources-secret-full
+      field: uri
+    - key: bucket
+      secretName: sources-secret-full
+      customField: bucket
+EOF
+  wait_sync_error test-sources "not managed by this VaultwardenSecret"
+  [ "$(secret_value test-sources theirs)" = "keep-me" ] || die "unowned Secret was modified"
+
+  kubectl -n app-test patch vaultwardensecret test-sources --type=merge \
+    -p '{"spec":{"adoptExistingSecret":true}}' >/dev/null
+  wait_secret_value test-sources bucket "backups"
+  wait_secret_value test-sources uri "https://s3.example.com"
+  wait_secret_value test-sources notes $'line 1\nline 2'
+  [ -z "$(secret_value test-sources theirs)" ] || die "adopted Secret kept its old data"
+
+  log "Verifying that keys dropped from the CR, or added by hand, are removed"
+  kubectl -n app-test patch vaultwardensecret test-sources --type=merge \
+    -p '{"spec":{"data":[{"key":"password","secretName":"sources-secret-full"}]}}' >/dev/null
+  wait_secret_value test-sources password "srcpass"
+  wait_secret_value test-sources bucket ""
+  kubectl -n app-test patch secret test-sources --type=merge \
+    -p '{"stringData":{"manual":"x"}}' >/dev/null
+  wait_secret_value test-sources manual ""
+  wait_secret_value test-sources password "srcpass"
+
+  log "Verifying that a partial item name no longer matches"
+  kubectl -n app-test patch vaultwardensecret test-sources --type=merge \
+    -p '{"spec":{"data":[{"key":"password","secretName":"sources-secret"}]}}' >/dev/null
+  wait_sync_error test-sources 'secret "sources-secret" not found'
+  [ "$(secret_value test-sources password)" = "srcpass" ] || die "failed sync modified the Secret"
+
+  kubectl -n app-test delete vaultwardensecret test-sources --wait=false >/dev/null
+  log "sources, ownership, and exact matching OK"
+}
+
+# ---------------------------------------------------------------------------
+# Step: namespace access policy
+# ---------------------------------------------------------------------------
+step_verify_access_policy() {
+  log "Verifying the namespace access policy"
+  helm upgrade vwo "$ROOT_DIR/charts/vaultwarden-operator" \
+    --namespace vwo --reuse-values \
+    --set-json "vault.accessPolicy={\"app-test\":[\"$ORG_NAME\"]}" \
+    --wait --timeout=120s >/dev/null
+
+  # test-secret has no vault, so it could reach the whole account: denied.
+  wait_sync_error test-secret "access policy"
+
+  # test-secret-scoped only reads the allowed organization: still syncs.
+  kubectl -n app-test annotate --overwrite vaultwardensecret test-secret-scoped \
+    secrets.vaultwarden.io/force-sync=1 >/dev/null
+  local ann="pending" ready
+  for _ in $(seq 1 60); do
+    ann="$(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.metadata.annotations.secrets\.vaultwarden\.io/force-sync}')"
+    [ -z "$ann" ] && break
+    sleep 1
+  done
+  [ -z "$ann" ] || die "force-sync of test-secret-scoped was not handled under the access policy"
+  ready="$(kubectl -n app-test get vaultwardensecret test-secret-scoped -o jsonpath='{.status.ready}')"
+  [ "$ready" = "true" ] || die "CR scoped to an allowed organization is not ready under the access policy"
+  log "access policy OK (unscoped CR denied, allowed organization still syncs)"
+}
+
+# ---------------------------------------------------------------------------
 # Step: API-key auth
 # ---------------------------------------------------------------------------
 step_verify_api_key_auth() {
@@ -680,24 +819,17 @@ step_verify_api_key_auth() {
     --from-literal=VAULTWARDEN_CLIENT_SECRET="$client_secret" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-  log "Restarting operator with API-key auth wired in via extraEnv (same mechanism documented in values.yaml)"
-  local extra_env_json='[{"name":"VAULTWARDEN_CLIENT_ID","valueFrom":{"secretKeyRef":{"name":"vaultwarden-operator-credentials","key":"VAULTWARDEN_CLIENT_ID"}}},{"name":"VAULTWARDEN_CLIENT_SECRET","valueFrom":{"secretKeyRef":{"name":"vaultwarden-operator-credentials","key":"VAULTWARDEN_CLIENT_SECRET"}}}]'
-  helm upgrade --install vwo "$ROOT_DIR/charts/vaultwarden-operator" \
-    --namespace vwo \
-    --set image.repository="${IMAGE_TAG%%:*}" \
-    --set image.tag="${IMAGE_TAG##*:}" \
-    --set image.pullPolicy=IfNotPresent \
-    --set replicaCount=2 \
-    --set networkPolicy.enabled=false \
-    --set-json "extraEnv=$extra_env_json" \
-    --wait --timeout=120s
+  # The chart already references both keys as optional, so a restart is enough.
+  log "Restarting operator to pick up the API key from the credentials Secret"
+  kubectl -n vwo rollout restart deployment/vwo-vaultwarden-operator >/dev/null
+  kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
 
   log "Waiting for the operator to authenticate over the API-key grant and become ready"
   local holder=""
   local vault_ready=false
   for _ in $(seq 1 30); do
     holder="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
-    if [ -n "$holder" ] && kubectl -n vwo logs "$holder" --tail=50 2>/dev/null | grep -q "vault client ready"; then
+    if [ -n "$holder" ] && kubectl -n vwo logs "$holder" 2>/dev/null | grep -c -e "using API-key" -e "vault client ready" | grep -qx 2; then
       vault_ready=true
       break
     fi
@@ -790,8 +922,10 @@ main() {
   step_verify_status_error_clears
   step_verify_refresh_on_miss
   step_verify_force_sync
+  step_verify_sources_and_ownership
   step_verify_failover
   step_verify_api_key_auth
+  step_verify_access_policy
   step_verify_rbac_gap
   log "All e2e checks passed."
 }

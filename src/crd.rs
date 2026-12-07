@@ -2,12 +2,33 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Built-in field of a Vaultwarden item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretField {
+    Username,
+    Password,
+    Notes,
+    Uri,
+}
+
+impl std::fmt::Display for SecretField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SecretField::Username => "username",
+            SecretField::Password => "password",
+            SecretField::Notes => "notes",
+            SecretField::Uri => "uri",
+        })
+    }
+}
+
 /// Maps a Kubernetes Secret key to a Vaultwarden item name.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct VaultwardenSecretDataItem {
     /// Key name in the resulting Kubernetes Secret.
     pub key: String,
-    /// Item name to look up in Vaultwarden (case-insensitive, supports partial match).
+    /// Item name to look up in Vaultwarden (full name, case-insensitive).
     #[serde(
         rename = "secretName",
         default,
@@ -26,6 +47,21 @@ pub struct VaultwardenSecretDataItem {
     /// is not found within that organization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
+    /// Field to read from the item: `username`, `password`, `notes`, or `uri`
+    /// (the item's first URI). The sync fails if the field is empty. Mutually
+    /// exclusive with `customField`. With neither set, the password is used,
+    /// falling back to a custom field named `value`, `secret`, `api_key`,
+    /// `apikey`, or `token`, then the notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<SecretField>,
+    /// Name of a custom field to read from the item (case-sensitive). The sync
+    /// fails if it is missing or empty. Mutually exclusive with `field`.
+    #[serde(
+        rename = "customField",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_field: Option<String>,
 }
 
 impl VaultwardenSecretDataItem {
@@ -73,6 +109,11 @@ pub struct VaultwardenSecretSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub default_vault: Option<String>,
+    /// Take over an existing Secret of the same name that this resource doesn't
+    /// own. Its data is replaced, and it is deleted along with this resource.
+    /// When false (the default), the sync fails instead.
+    #[serde(rename = "adoptExistingSecret", default)]
+    pub adopt_existing_secret: bool,
     /// List of Vaultwarden items to fetch.
     pub data: Vec<VaultwardenSecretDataItem>,
 }
@@ -164,6 +205,42 @@ mod tests {
     }
 
     #[test]
+    fn test_field_parsing() {
+        assert_eq!(
+            item("key: k\nsecretName: i\nfield: username").field,
+            Some(SecretField::Username)
+        );
+        assert_eq!(
+            item("key: k\nsecretName: i\nfield: password").field,
+            Some(SecretField::Password)
+        );
+        assert_eq!(
+            item("key: k\nsecretName: i\nfield: notes").field,
+            Some(SecretField::Notes)
+        );
+        assert_eq!(
+            item("key: k\nsecretName: i\nfield: uri").field,
+            Some(SecretField::Uri)
+        );
+        let unset = item("key: k\nsecretName: i");
+        assert_eq!(unset.field, None);
+        assert_eq!(unset.custom_field, None);
+        assert_eq!(
+            item("key: k\nsecretName: i\ncustomField: bucket")
+                .custom_field
+                .as_deref(),
+            Some("bucket")
+        );
+    }
+
+    #[test]
+    fn test_field_rejects_unknown_value() {
+        let res: Result<VaultwardenSecretDataItem, _> =
+            serde_yaml::from_str("key: k\nsecretName: i\nfield: totp");
+        assert!(res.is_err());
+    }
+
+    #[test]
     fn test_spec_default_vault_and_entry_vault() {
         let spec: VaultwardenSecretSpec = serde_yaml::from_str(
             "defaultVault: Kubernetes - Common\n\
@@ -182,5 +259,6 @@ mod tests {
         let spec: VaultwardenSecretSpec =
             serde_yaml::from_str("data:\n- key: a\n  secretName: item-a\n").expect("valid spec");
         assert_eq!(spec.default_vault, None);
+        assert!(!spec.adopt_existing_secret);
     }
 }

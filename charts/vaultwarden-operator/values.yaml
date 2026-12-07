@@ -54,6 +54,14 @@ vault:
   # load on Vaultwarden if many VaultwardenSecrets fail at once. Empty uses the
   # operator's built-in default (30s).
   minRefreshInterval: ""
+  # -- Which namespaces may read which vaults: a map of namespace to a list of
+  # Vaultwarden organization names (case-insensitive). "*" in the list grants the
+  # whole account, including the personal vault. Empty allows every namespace to
+  # read everything; once set, namespaces not listed are denied. Example:
+  #   accessPolicy:
+  #     backup: ["Kubernetes - Common"]
+  #     admin: ["*"]
+  accessPolicy: {}
 
 # -- Static environment variables added to the operator container.
 env:

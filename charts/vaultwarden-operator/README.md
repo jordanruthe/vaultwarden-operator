@@ -50,6 +50,9 @@ The CRD is templated and gated by `installCRDs` (default `true`), so Helm will u
 it alongside the chart. The CRD is annotated with `helm.sh/resource-policy: keep` to
 prevent accidental deletion of user resources on `helm uninstall`.
 
+Version 0.5.0 has breaking changes. Read
+[Upgrading to 0.5.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-050) first.
+
 ## Uninstalling
 
 ```sh
@@ -79,6 +82,9 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `serviceAccount.annotations` | object | `{}` | ServiceAccount annotations |
 | `rbac.create` | bool | `true` | Create ClusterRole and ClusterRoleBinding |
 | `credentials.existingSecret` | string | `vaultwarden-operator-credentials` | Name of the pre-existing credentials Secret |
+| `vault.cacheRefreshInterval` | string | `""` | Background vault re-sync interval (operator default `5m`) |
+| `vault.minRefreshInterval` | string | `""` | Cooldown between on-demand re-syncs (operator default `30s`) |
+| `vault.accessPolicy` | object | `{}` | Map of namespace to the organizations it may read (`"*"` = whole account). Empty allows everything; once set, unlisted namespaces are denied |
 | `env.RUST_LOG` | string | `info` | Log level |
 | `extraEnv` | list | `[]` | Additional env vars (raw envVar objects) |
 | `podSecurityContext` | object | hardened (uid/gid 65532, seccomp) | Pod security context |

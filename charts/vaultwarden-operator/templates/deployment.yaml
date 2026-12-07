@@ -74,6 +74,10 @@ spec:
             - name: VAULT_CACHE_MIN_REFRESH_INTERVAL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.vault.accessPolicy }}
+            - name: VAULT_ACCESS_POLICY
+              value: {{ toJson . | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

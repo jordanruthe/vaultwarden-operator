@@ -21,7 +21,8 @@ use uuid::Uuid;
 
 use auth::{authenticate, refresh_token, AuthError};
 use crypto::SymmetricKey;
-use sync::{decrypt_vault, extract_secret, fetch_sync, lookup_item, LookupError, SyncError};
+pub use sync::SecretSource;
+use sync::{decrypt_vault, extract_value, fetch_sync, lookup_item, LookupError, SyncError};
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -41,6 +42,8 @@ pub struct SecretRequest {
     pub name: String,
     /// Organization name to scope the search to; `None` = whole account.
     pub vault: Option<String>,
+    /// Which value of the item to read.
+    pub source: SecretSource,
 }
 
 /// Shared session state protected by a readers-writer lock.
@@ -177,7 +180,7 @@ impl VaultClient {
         let mut result = Vec::with_capacity(requests.len());
         for req in requests {
             let item = lookup_item(cache, &req.name, req.vault.as_deref())?;
-            result.push(extract_secret(item).to_string());
+            result.push(extract_value(item, &req.source)?.to_string());
         }
         Ok(result)
     }

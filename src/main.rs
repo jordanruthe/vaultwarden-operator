@@ -15,6 +15,7 @@ mod crd;
 mod duration;
 mod health;
 mod leader;
+mod policy;
 mod vault;
 
 use std::{sync::Arc, time::Duration};
@@ -30,6 +31,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 use controller::{error_policy, force_sync_predicate, reconcile, Context};
 use crd::VaultwardenSecret;
+use policy::AccessPolicy;
 use vault::initialize_vault_client;
 
 /// Default vault cache refresh interval. Reconciles read the in-memory cache; this
@@ -150,6 +152,15 @@ async fn main() -> anyhow::Result<()> {
         "vault cache refresh intervals configured"
     );
 
+    // A broken policy must stop the operator: ignoring it would allow everything.
+    let access_policy = AccessPolicy::parse(optional_env("VAULT_ACCESS_POLICY").as_deref())
+        .map_err(|e| anyhow::anyhow!("invalid VAULT_ACCESS_POLICY: {e}"))?;
+    if access_policy.is_configured() {
+        info!("vault access policy configured; unlisted namespaces are denied");
+    } else {
+        info!("no vault access policy; every namespace can read the whole account");
+    }
+
     // ---------------------------------------------------------------------------
     // Vault client init (fails fast → process exits if Vaultwarden is unreachable)
     // ---------------------------------------------------------------------------
@@ -228,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
     let ctx = Arc::new(Context {
         client: kube_client.clone(),
         vault: vault_client,
+        policy: access_policy,
     });
 
     let vws_api: Api<VaultwardenSecret> = Api::all(kube_client.clone());

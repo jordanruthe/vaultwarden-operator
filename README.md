@@ -24,7 +24,7 @@ spec:
   defaultVault: "Kubernetes - Common"  # optional org name to scope all lookups
   data:
     - key: DATABASE_PASSWORD   # key in the output Secret
-      secretName: "Prod DB"    # vault item name (case-insensitive, partial match)
+      secretName: "Prod DB"    # vault item name (full name, case-insensitive)
       vault: "Kubernetes Secrets"  # optional per-entry override of defaultVault
     - key: API_KEY
       secretName: "My API Key" # uses defaultVault
@@ -41,11 +41,54 @@ This creates a `Secret` named `my-app-secrets` in `my-app` with `DATABASE_PASSWO
 - Only items owned by that organization match — personal-vault items are excluded.
 - If the item is not found in that organization, the sync **fails** (Ready=False, `status.lastSyncError` explains) — it never falls back to a same-named item in another vault.
 - A vault name matching multiple organizations is an error; rename one to disambiguate.
-- The substring (partial) match still applies within the scoped organization.
 
-When neither `vault` nor `defaultVault` is set, the item is matched by name across the whole account (personal vault + all organizations), as before.
+When neither `vault` nor `defaultVault` is set, the item is matched by name across the whole account (personal vault + all organizations).
 
-> **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, and `defaultVault`.
+Either way, the name must be the item's full name, and it must be unique within the scope:
+if several items match, the sync fails instead of picking one. Items in the trash are ignored.
+
+### Restricting namespaces
+
+By default, anyone who can create a `VaultwardenSecret` in any namespace can read everything the
+operator's account can see. To limit that, set `vault.accessPolicy` in the Helm values:
+
+```yaml
+vault:
+  accessPolicy:
+    backup: ["Kubernetes - Common"]  # only this organization
+    admin: ["*"]                     # whole account, including the personal vault
+```
+
+Once a policy is set, namespaces it doesn't list are denied. A namespace without `"*"` must set
+`vault` or `defaultVault`. A denied sync fails with the reason in `status.lastSyncError`; a
+`Secret` that was synced earlier is **not** deleted. Without Helm, set `VAULT_ACCESS_POLICY` to the
+same map as JSON. The operator refuses to start if it is invalid.
+
+### Managed Secret
+
+The operator replaces the `Secret`'s data as a whole, so keys you remove from the CR, or add to the
+`Secret` by hand, disappear. Other labels and annotations are kept.
+
+If a `Secret` with the same name already exists and doesn't belong to the CR, the sync fails. Set
+`spec.adoptExistingSecret: true` to take it over: its data is replaced, and it is deleted along with
+the CR. A `Secret` managed by another controller is never taken over.
+
+> **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, and `adoptExistingSecret`.
+
+#### Upgrading to 0.5.0
+
+Check your existing resources for these breaking changes. An affected CR goes `Ready=false` with the
+reason in `status.lastSyncError`, and its current `Secret` stays as it is.
+
+- **Full item names only.** Partial matches no longer work; use the item's full name.
+- **Names must be unique in scope.** Rename duplicates, or set `vault` to pick an organization.
+- **Other custom fields need `customField`.** An entry without `field` or `customField` still falls back
+  from the password to the well-known custom fields and then the notes, but no longer to an arbitrary
+  custom field.
+- **Items with no usable value fail** instead of syncing an empty string.
+- **Existing Secrets aren't overwritten** unless the CR owns them or sets `adoptExistingSecret`.
+- **Extra keys are removed** from managed Secrets, including ones added by hand.
+- **Trashed items are ignored.** Restore the item if a CR still needs it.
 
 ### Vault cache refresh
 
@@ -66,7 +109,7 @@ in the Helm chart's `values.yaml`):
   so a batch of CRs failing at once collapses into a single extra `/api/sync` call.
 
 A vault name matching multiple organizations (`VaultAmbiguous`) is a naming conflict,
-not staleness, so it fails immediately without triggering a refresh.
+not staleness, so it fails immediately without triggering a refresh. The same goes for duplicate item names.
 
 ### Force refresh
 
@@ -87,13 +130,46 @@ time, with no `--overwrite` and no unique value needed (the value is ignored). A
 many CRs at once collapses into a single `/api/sync` call. If the forced refresh fails, the
 CR goes `Ready=false` with the reason in `status.lastSyncError`.
 
-### Secret value extraction priority
+### Choosing which value to read
 
-For each vault item, the operator extracts the value using this priority:
-1. `login.password`
-2. Custom field named `value`, `secret`, `api_key`, `apikey`, or `token`
-3. `notes`
-4. First non-empty custom field value
+Each entry reads one value from its item. This lets one item hold a whole set of related values,
+such as S3 credentials:
+
+```yaml
+data:
+  - key: AWS_ACCESS_KEY_ID
+    secretName: rustfs-k8up
+    field: username
+  - key: AWS_SECRET_ACCESS_KEY
+    secretName: rustfs-k8up
+    field: password
+  - key: S3_ENDPOINT
+    secretName: rustfs-k8up
+    field: uri
+  - key: S3_BUCKET
+    secretName: rustfs-k8up
+    customField: bucket
+```
+
+| Setting | Reads |
+|---|---|
+| `field: password` | Login password |
+| `field: username` | Login username |
+| `field: uri` | The item's first URI |
+| `field: notes` | Notes, including line breaks |
+| `customField: <name>` | The custom field with exactly that name (case-sensitive) |
+
+`field` and `customField` can't be combined. Neither falls back to another value: if the selected one
+is missing or empty, the sync **fails** (Ready=False, `status.lastSyncError` explains) and the managed
+`Secret` is left unchanged. Duplicate custom field names and Bitwarden's "linked" fields also fail.
+
+With neither set, the entry uses the first of these that isn't empty:
+
+1. The login password
+2. A custom field named `value`, `secret`, `api_key`, `apikey`, or `token`
+3. The notes
+
+If none of them has a value, the sync fails. Any other custom field needs `customField`.
 
 ## Install via Helm
 
@@ -155,6 +231,7 @@ kubectl apply -f your-vaultwardensecret.yaml
 | `VAULTWARDEN_PASSWORD` | ✅ | Login password |
 | `VAULTWARDEN_CLIENT_ID` | ❌ | API key client ID (bypasses 2FA) |
 | `VAULTWARDEN_CLIENT_SECRET` | ❌ | API key client secret (bypasses 2FA) |
+| `VAULT_ACCESS_POLICY` | ❌ | JSON map of namespace to allowed organizations (see [Restricting namespaces](#restricting-namespaces)) |
 | `RUST_LOG` | ❌ | Log level (default: `info`) |
 
 ## Development
@@ -180,13 +257,14 @@ cargo fmt --check
 src/
   main.rs          Startup: env config, vault init, spawn tasks, run controller
   crd.rs           VaultwardenSecret CRD types (kube-derive + schemars)
-  controller.rs    Reconciler: finalizer, vault fetch, Secret create/patch, status
+  controller.rs    Reconciler: finalizer, vault fetch, Secret ownership + write, status
+  policy.rs        Namespace -> vault access policy
   health.rs        /healthz + /readyz HTTP server on :8081
   vault/
     mod.rs         VaultClient: shared session, cached vault, fetch_secrets()
     auth.rs        Prelogin, password/API-key grants, token refresh
     crypto.rs      Bitwarden CipherString, AES-CBC+HMAC, PBKDF2/Argon2id, HKDF, RSA
-    sync.rs        /api/sync model, org-key decrypt, find_item/extract_secret
+    sync.rs        /api/sync model, org-key decrypt, find_item/extract_value
   crdgen.rs        Binary: prints CRD YAML to stdout
 ```
 

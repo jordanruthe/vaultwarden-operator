@@ -4,7 +4,8 @@
 //! Faithfully ports the relevant parts of api_client.go and client.go:
 //! - `decryptCipher` → `decrypt_cipher`
 //! - `findItem`      → `find_item`
-//! - `extractSecret` → `extract_secret`
+//!
+//! Unlike the Go version, names match exactly and every value has one explicit source.
 
 use std::collections::HashMap;
 
@@ -17,6 +18,7 @@ use super::crypto::{
     decrypt_cipher_key, decrypt_org_key, decrypt_private_key, decrypt_str, CryptoError,
     SymmetricKey,
 };
+use crate::crd::SecretField;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -83,6 +85,9 @@ pub struct SyncCipher {
     pub notes: Option<String>,
     pub login: Option<SyncLogin>,
     pub card: Option<SyncCard>,
+    /// Set while the item is in the trash; `/api/sync` still returns such items.
+    #[serde(rename = "deletedDate", default)]
+    pub deleted_date: Option<String>,
     #[serde(default)]
     pub fields: Vec<SyncField>,
 }
@@ -109,6 +114,9 @@ pub struct SyncCard {
     pub code: Option<String>,
 }
 
+/// Custom field type that only points at another field and has no value of its own.
+pub const FIELD_TYPE_LINKED: u8 = 3;
+
 #[derive(Debug, Deserialize)]
 pub struct SyncField {
     pub name: Option<String>,
@@ -133,8 +141,26 @@ pub struct DecryptedItem {
     pub password: String,
     pub notes: String,
     pub uri: String,
-    /// Custom fields by decrypted field name.
-    pub fields: HashMap<String, String>,
+    /// Custom fields in item order. Names are not necessarily unique.
+    pub fields: Vec<CustomField>,
+}
+
+/// A decrypted custom field.
+#[derive(Debug, Clone)]
+pub struct CustomField {
+    pub name: String,
+    pub value: String,
+    pub field_type: u8,
+}
+
+/// Which value of an item to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretSource {
+    /// Nothing selected in the CR: the password, else the fallbacks in `default_value`.
+    Default,
+    Field(SecretField),
+    /// Custom field by exact, case-sensitive name.
+    Custom(String),
 }
 
 /// A decrypted vault snapshot: items plus an organization-name index.
@@ -182,16 +208,44 @@ pub enum LookupError {
     },
     #[error("secret {name:?} not found in vault cache ({searched} items searched)")]
     NotFound { name: String, searched: usize },
+    #[error(
+        "secret {0:?} has no password, notes, or default custom field; set field or customField"
+    )]
+    NoValue(String),
+    #[error("secret {name:?} has no {field} set")]
+    FieldEmpty { name: String, field: SecretField },
+    #[error(
+        "{count} items are named {name:?}; rename them, or set vault if they are in \
+         different organizations"
+    )]
+    ItemAmbiguous { name: String, count: usize },
+    #[error("secret {name:?} has no custom field {field:?} (names are case-sensitive)")]
+    CustomFieldNotFound { name: String, field: String },
+    #[error("custom field {field:?} of secret {name:?} is empty")]
+    CustomFieldEmpty { name: String, field: String },
+    #[error("secret {name:?} has several custom fields named {field:?}; use unique names")]
+    CustomFieldAmbiguous { name: String, field: String },
+    #[error(
+        "custom field {field:?} of secret {name:?} is a linked field, which is not \
+         supported; read the field it links to instead"
+    )]
+    CustomFieldLinked { name: String, field: String },
 }
 
 impl LookupError {
     /// Whether this error indicates the cache may simply be stale (item recently
-    /// created/moved, organization recently added) rather than a permanent
+    /// created/moved/edited, organization recently added) rather than a permanent
     /// configuration problem. Staleness-class errors are worth retrying after an
-    /// on-demand re-sync; `VaultAmbiguous` is a naming conflict that a re-sync
-    /// cannot fix.
+    /// on-demand re-sync; naming conflicts and linked fields need a change in
+    /// Vaultwarden, so they wait for the regular refresh.
     pub fn is_stale_miss(&self) -> bool {
-        !matches!(self, LookupError::VaultAmbiguous(_))
+        !matches!(
+            self,
+            LookupError::VaultAmbiguous(_)
+                | LookupError::ItemAmbiguous { .. }
+                | LookupError::CustomFieldAmbiguous { .. }
+                | LookupError::CustomFieldLinked { .. }
+        )
     }
 }
 
@@ -270,6 +324,11 @@ pub fn decrypt_vault(sync: &SyncResponse, sym_key: &SymmetricKey) -> (VaultCache
     let mut items = Vec::with_capacity(sync.ciphers.len());
     let mut skips = DecryptSkips::default();
     for cipher in &sync.ciphers {
+        // Trashed items must neither be synced nor make a live item's name ambiguous.
+        if cipher.deleted_date.is_some() {
+            continue;
+        }
+
         let key = if let Some(org_id) = &cipher.organization_id {
             if org_id.is_empty() {
                 sym_key
@@ -357,7 +416,7 @@ pub fn decrypt_cipher(
         }
     }
 
-    let mut fields = HashMap::new();
+    let mut fields = Vec::with_capacity(cipher.fields.len());
     for field in &cipher.fields {
         let fname = field
             .name
@@ -370,7 +429,11 @@ pub fn decrypt_cipher(
             .map(|v| decrypt_str(v, key).unwrap_or_default())
             .unwrap_or_default();
         if !fname.is_empty() {
-            fields.insert(fname, fvalue);
+            fields.push(CustomField {
+                name: fname,
+                value: fvalue,
+                field_type: field.field_type,
+            });
         }
     }
 
@@ -387,40 +450,30 @@ pub fn decrypt_cipher(
     })
 }
 
-/// Search `items` for `name`, optionally restricted to one organization.
-///
-/// Priority:
-/// 1. Exact case-insensitive match.
-/// 2. Substring (partial) match.
+/// Search `items` for `name` (full name, case-insensitive), optionally restricted to
+/// one organization. Several matches are an error rather than an arbitrary pick.
 ///
 /// With `org_id = None`, items from the personal vault and all organizations
-/// match (legacy behavior). With `org_id = Some(..)`, only items owned by
-/// that organization match.
+/// match. With `org_id = Some(..)`, only items owned by that organization match.
 pub fn find_item<'a>(
     items: &'a [DecryptedItem],
     name: &str,
     org_id: Option<&str>,
-) -> Option<&'a DecryptedItem> {
+) -> Result<Option<&'a DecryptedItem>, LookupError> {
     let key = name.to_lowercase();
-    let in_scope =
-        |item: &DecryptedItem| org_id.is_none_or(|id| item.organization_id.as_deref() == Some(id));
+    let matches: Vec<&DecryptedItem> = items
+        .iter()
+        .filter(|item| org_id.is_none_or(|id| item.organization_id.as_deref() == Some(id)))
+        .filter(|item| item.name.to_lowercase() == key)
+        .collect();
 
-    // Exact match.
-    for item in items {
-        if in_scope(item) && item.name.to_lowercase() == key {
-            return Some(item);
-        }
+    if matches.len() > 1 {
+        return Err(LookupError::ItemAmbiguous {
+            name: name.to_string(),
+            count: matches.len(),
+        });
     }
-
-    // Partial match.
-    for item in items {
-        if in_scope(item) && item.name.to_lowercase().contains(&key) {
-            debug!("partial match found for secret lookup");
-            return Some(item);
-        }
-    }
-
-    None
+    Ok(matches.first().copied())
 }
 
 /// Look up `name` in the cache, scoped to `vault` (an organization name,
@@ -444,7 +497,7 @@ pub fn lookup_item<'a>(
             if org_ids.len() > 1 {
                 return Err(LookupError::VaultAmbiguous(v.to_string()));
             }
-            find_item(&cache.items, name, Some(&org_ids[0])).ok_or_else(|| {
+            find_item(&cache.items, name, Some(&org_ids[0]))?.ok_or_else(|| {
                 LookupError::NotFoundInVault {
                     name: name.to_string(),
                     vault: v.to_string(),
@@ -452,44 +505,76 @@ pub fn lookup_item<'a>(
                 }
             })
         }
-        None => find_item(&cache.items, name, None).ok_or_else(|| LookupError::NotFound {
+        None => find_item(&cache.items, name, None)?.ok_or_else(|| LookupError::NotFound {
             name: name.to_string(),
             searched: cache.items.len(),
         }),
     }
 }
 
-/// Extract the most relevant secret value from a decrypted item.
-///
-/// Priority (matches Go `extractSecret`):
+/// The value of an item when the CR doesn't select one. First non-empty of:
 /// 1. `login.password`
 /// 2. Custom field named `value`, `secret`, `api_key`, `apikey`, or `token`
 /// 3. `notes`
-/// 4. First non-empty field value
-pub fn extract_secret(item: &DecryptedItem) -> &str {
-    if !item.password.is_empty() {
-        return &item.password;
-    }
+///
+/// Other custom fields are only read through `customField`.
+fn default_value(item: &DecryptedItem) -> Option<&str> {
+    let well_known = ["value", "secret", "api_key", "apikey", "token"]
+        .into_iter()
+        .flat_map(|name| item.fields.iter().filter(move |f| f.name == name));
 
-    for name in &["value", "secret", "api_key", "apikey", "token"] {
-        if let Some(v) = item.fields.get(*name) {
-            if !v.is_empty() {
-                return v;
+    std::iter::once(item.password.as_str())
+        .chain(well_known.map(|f| f.value.as_str()))
+        .chain(std::iter::once(item.notes.as_str()))
+        .find(|v| !v.is_empty())
+}
+
+/// Read the requested value from a decrypted item.
+///
+/// An explicitly selected source never falls back to another one. A missing or empty
+/// value is always an error, so an empty string is never written to a Secret.
+pub fn extract_value<'a>(
+    item: &'a DecryptedItem,
+    source: &SecretSource,
+) -> Result<&'a str, LookupError> {
+    match source {
+        SecretSource::Default => {
+            default_value(item).ok_or_else(|| LookupError::NoValue(item.name.clone()))
+        }
+        SecretSource::Field(field) => {
+            let value = match field {
+                SecretField::Username => &item.username,
+                SecretField::Password => &item.password,
+                SecretField::Notes => &item.notes,
+                SecretField::Uri => &item.uri,
+            };
+            if value.is_empty() {
+                return Err(LookupError::FieldEmpty {
+                    name: item.name.clone(),
+                    field: *field,
+                });
             }
+            Ok(value)
+        }
+        SecretSource::Custom(wanted) => {
+            let name = item.name.clone();
+            let field = wanted.clone();
+            let mut matches = item.fields.iter().filter(|f| f.name == *wanted);
+            let Some(found) = matches.next() else {
+                return Err(LookupError::CustomFieldNotFound { name, field });
+            };
+            if matches.next().is_some() {
+                return Err(LookupError::CustomFieldAmbiguous { name, field });
+            }
+            if found.field_type == FIELD_TYPE_LINKED {
+                return Err(LookupError::CustomFieldLinked { name, field });
+            }
+            if found.value.is_empty() {
+                return Err(LookupError::CustomFieldEmpty { name, field });
+            }
+            Ok(&found.value)
         }
     }
-
-    if !item.notes.is_empty() {
-        return &item.notes;
-    }
-
-    for v in item.fields.values() {
-        if !v.is_empty() {
-            return v;
-        }
-    }
-
-    ""
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +660,7 @@ mod tests {
             notes: None,
             login: None,
             card: None,
+            deleted_date: None,
             fields: vec![],
         };
 
@@ -609,6 +695,7 @@ mod tests {
             notes: Some(encrypt_type2(&item_enc, &item_mac, &[5u8; 16], b"note")),
             login: None,
             card: None,
+            deleted_date: None,
             fields: vec![],
         };
 
@@ -638,6 +725,7 @@ mod tests {
             notes: None,
             login: None,
             card: None,
+            deleted_date: None,
             fields: vec![],
         };
 
@@ -661,6 +749,7 @@ mod tests {
             notes: None,
             login: None,
             card: None,
+            deleted_date: None,
             fields: vec![],
         };
 
@@ -679,30 +768,33 @@ mod tests {
             password: format!("pw-{name}-{}", org_id.unwrap_or("personal")),
             notes: String::new(),
             uri: String::new(),
-            fields: HashMap::new(),
+            fields: vec![],
         }
     }
 
-    #[test]
-    fn test_find_item_exact() {
-        let items = vec![make_item("MySecret", None), make_item("OtherSecret", None)];
-
-        let found = find_item(&items, "mysecret", None).unwrap();
-        assert_eq!(found.name, "MySecret");
+    fn find<'a>(
+        items: &'a [DecryptedItem],
+        name: &str,
+        org_id: Option<&str>,
+    ) -> Option<&'a DecryptedItem> {
+        find_item(items, name, org_id).expect("unambiguous")
     }
 
     #[test]
-    fn test_find_item_partial() {
-        let items = vec![make_item("Production API Key", None)];
+    fn test_find_item_exact_case_insensitive() {
+        let items = vec![make_item("MySecret", None), make_item("OtherSecret", None)];
+        assert_eq!(find(&items, "mysecret", None).unwrap().name, "MySecret");
+    }
 
-        let found = find_item(&items, "api key", None).unwrap();
-        assert_eq!(found.name, "Production API Key");
+    #[test]
+    fn test_find_item_does_not_match_partial_names() {
+        let items = vec![make_item("rustfs-k8up-access-key", None)];
+        assert!(find(&items, "rustfs-k8up", None).is_none());
     }
 
     #[test]
     fn test_find_item_not_found() {
-        let items: Vec<DecryptedItem> = vec![];
-        assert!(find_item(&items, "missing", None).is_none());
+        assert!(find(&[], "missing", None).is_none());
     }
 
     #[test]
@@ -713,31 +805,37 @@ mod tests {
             make_item("shared-name", None),
         ];
 
-        let found = find_item(&items, "shared-name", Some("org-b")).unwrap();
+        let found = find(&items, "shared-name", Some("org-b")).unwrap();
         assert_eq!(found.password, "pw-shared-name-org-b");
+    }
+
+    #[test]
+    fn test_find_item_ambiguous() {
+        let items = vec![
+            make_item("shared-name", Some("org-a")),
+            make_item("Shared-Name", None),
+            make_item("twice", Some("org-a")),
+            make_item("twice", Some("org-a")),
+        ];
+
+        let err = find_item(&items, "shared-name", None).unwrap_err();
+        assert!(
+            matches!(err, LookupError::ItemAmbiguous { count: 2, .. }),
+            "{err}"
+        );
+        assert!(find_item(&items, "twice", Some("org-a")).is_err());
     }
 
     #[test]
     fn test_find_item_org_filter_excludes_personal() {
         let items = vec![make_item("only-personal", None)];
-        assert!(find_item(&items, "only-personal", Some("org-a")).is_none());
+        assert!(find(&items, "only-personal", Some("org-a")).is_none());
     }
 
     #[test]
     fn test_find_item_no_filter_matches_org_items() {
         let items = vec![make_item("org-item", Some("org-a"))];
-        assert!(find_item(&items, "org-item", None).is_some());
-    }
-
-    #[test]
-    fn test_find_item_exact_beats_partial_within_scope() {
-        let items = vec![
-            make_item("api key extended", Some("org-a")),
-            make_item("api key", Some("org-a")),
-        ];
-
-        let found = find_item(&items, "api key", Some("org-a")).unwrap();
-        assert_eq!(found.name, "api key");
+        assert!(find(&items, "org-item", None).is_some());
     }
 
     fn org(id: &str, name: &str) -> SyncOrganization {
@@ -836,6 +934,11 @@ mod tests {
         }
         .is_stale_miss());
         assert!(LookupError::VaultNotFound("v".into()).is_stale_miss());
+        assert!(LookupError::FieldEmpty {
+            name: "x".into(),
+            field: SecretField::Username
+        }
+        .is_stale_miss());
         assert!(!LookupError::VaultAmbiguous("v".into()).is_stale_miss());
     }
 
@@ -855,6 +958,7 @@ mod tests {
             notes: None,
             login: None,
             card: None,
+            deleted_date: None,
             fields: vec![],
         };
 
@@ -879,57 +983,154 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_secret_password_priority() {
-        let item = DecryptedItem {
-            id: "1".into(),
-            cipher_type: 1,
+    fn test_decrypt_vault_skips_trashed_items() {
+        let (key, enc_key, mac_key) = make_key();
+        let cipher = |id: &str, deleted_date: Option<&str>| SyncCipher {
+            id: id.into(),
+            cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: None,
-            name: "Test".into(),
-            username: String::new(),
-            password: "thepassword".into(),
-            notes: "the notes".into(),
-            uri: String::new(),
-            fields: {
-                let mut m = HashMap::new();
-                m.insert("value".into(), "field_value".into());
-                m
+            name: encrypt_type2(&enc_key, &mac_key, &[1u8; 16], b"rotated"),
+            key: None,
+            notes: None,
+            login: None,
+            card: None,
+            deleted_date: deleted_date.map(str::to_string),
+            fields: vec![],
+        };
+        let sync = SyncResponse {
+            profile: SyncProfile {
+                id: "u1".into(),
+                email: "u@example.com".into(),
+                key: String::new(),
+                private_key: String::new(),
+                organizations: vec![],
             },
+            ciphers: vec![
+                cipher("trashed", Some("2026-12-01T00:00:00.000000Z")),
+                cipher("live", None),
+            ],
         };
-        assert_eq!(extract_secret(&item), "thepassword");
+
+        let (cache, skips) = decrypt_vault(&sync, &key);
+        assert_eq!(skips.total(), 0);
+        assert_eq!(lookup_item(&cache, "rotated", None).unwrap().id, "live");
     }
 
     #[test]
-    fn test_extract_secret_field_priority() {
-        let mut fields = HashMap::new();
-        fields.insert("token".into(), "mytoken".into());
-
-        let item = DecryptedItem {
-            id: "1".into(),
-            cipher_type: 2,
-            organization_id: None,
-            name: "Test".into(),
-            username: String::new(),
-            password: String::new(),
-            notes: "fallback notes".into(),
-            uri: String::new(),
-            fields,
+    fn test_sync_cipher_parses_deleted_date() {
+        let parse = |extra: &str| -> SyncCipher {
+            serde_json::from_str(&format!(
+                r#"{{"id":"1","type":1,"organizationId":null,"name":"n","notes":null,"login":null,"card":null{extra}}}"#
+            ))
+            .unwrap()
         };
-        assert_eq!(extract_secret(&item), "mytoken");
+        assert!(parse("").deleted_date.is_none());
+        assert!(parse(r#","deletedDate":null"#).deleted_date.is_none());
+        assert!(parse(r#","deletedDate":"2026-12-01T00:00:00Z""#)
+            .deleted_date
+            .is_some());
+    }
+
+    fn custom(name: &str, value: &str, field_type: u8) -> CustomField {
+        CustomField {
+            name: name.into(),
+            value: value.into(),
+            field_type,
+        }
     }
 
     #[test]
-    fn test_extract_secret_notes_fallback() {
-        let item = DecryptedItem {
-            id: "1".into(),
-            cipher_type: 2,
-            organization_id: None,
-            name: "Test".into(),
-            username: String::new(),
-            password: String::new(),
-            notes: "secret note".into(),
-            uri: String::new(),
-            fields: HashMap::new(),
-        };
-        assert_eq!(extract_secret(&item), "secret note");
+    fn test_extract_value_returns_requested_field() {
+        let mut item = make_item("s3", None);
+        item.username = "access-key".into();
+        item.password = "secret-key".into();
+        item.notes = "line 1\nline 2".into();
+        item.uri = "https://s3.example.com".into();
+
+        for (field, expected) in [
+            (SecretField::Username, "access-key"),
+            (SecretField::Password, "secret-key"),
+            (SecretField::Notes, "line 1\nline 2"),
+            (SecretField::Uri, "https://s3.example.com"),
+        ] {
+            let value = extract_value(&item, &SecretSource::Field(field)).unwrap();
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn test_extract_value_empty_field_errors_without_fallback() {
+        let mut item = make_item("s3", None);
+        item.password = String::new();
+        item.fields = vec![custom("value", "field_value", 0)];
+
+        for field in [
+            SecretField::Username,
+            SecretField::Password,
+            SecretField::Notes,
+            SecretField::Uri,
+        ] {
+            let err = extract_value(&item, &SecretSource::Field(field)).unwrap_err();
+            assert_eq!(err.to_string(), format!("secret \"s3\" has no {field} set"));
+        }
+    }
+
+    #[test]
+    fn test_extract_value_default_priority() {
+        let mut item = make_item("s3", None);
+        item.password = "pw".into();
+        item.notes = "notes".into();
+        item.fields = vec![
+            custom("first", "1", 0),
+            custom("second", "2", 0),
+            custom("token", "tok", 0),
+            custom("value", "val", 0),
+        ];
+        let get =
+            |item: &DecryptedItem| extract_value(item, &SecretSource::Default).map(str::to_string);
+
+        assert_eq!(get(&item).unwrap(), "pw");
+        item.password.clear();
+        assert_eq!(get(&item).unwrap(), "val");
+        item.fields.pop();
+        assert_eq!(get(&item).unwrap(), "tok");
+        item.fields.pop();
+        assert_eq!(get(&item).unwrap(), "notes");
+        item.notes.clear();
+        // Only "first" and "second" are left, which need an explicit customField.
+        assert_eq!(item.fields.len(), 2);
+        let err = get(&item).unwrap_err();
+        assert!(matches!(err, LookupError::NoValue(_)), "{err}");
+        assert!(err.is_stale_miss());
+    }
+
+    #[test]
+    fn test_extract_value_custom_field() {
+        let mut item = make_item("s3", None);
+        item.fields = vec![
+            custom("bucket", "backups", 0),
+            custom("Region", "eu", 1),
+            custom("empty", "", 0),
+            custom("dup", "a", 0),
+            custom("dup", "b", 0),
+            custom("linked", "", FIELD_TYPE_LINKED),
+        ];
+        let get = |name: &str| extract_value(&item, &SecretSource::Custom(name.into()));
+
+        assert_eq!(get("bucket").unwrap(), "backups");
+        assert_eq!(get("Region").unwrap(), "eu");
+
+        let missing = get("region").unwrap_err();
+        assert!(matches!(missing, LookupError::CustomFieldNotFound { .. }));
+        assert!(missing.is_stale_miss());
+        let empty = get("empty").unwrap_err();
+        assert!(matches!(empty, LookupError::CustomFieldEmpty { .. }));
+        assert!(empty.is_stale_miss());
+        let dup = get("dup").unwrap_err();
+        assert!(matches!(dup, LookupError::CustomFieldAmbiguous { .. }));
+        assert!(!dup.is_stale_miss());
+        let linked = get("linked").unwrap_err();
+        assert!(matches!(linked, LookupError::CustomFieldLinked { .. }));
+        assert!(!linked.is_stale_miss());
     }
 }
