@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use reqwest::Client as HttpClient;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -38,10 +38,45 @@ pub enum SyncError {
 // Bitwarden sync API types
 // ---------------------------------------------------------------------------
 
+/// Deserialize a field that the server may send as an explicit `null` (Vaultwarden does
+/// this for e.g. `fields`, `uris` and `privateKey`). `#[serde(default)]` alone only covers
+/// a *missing* key; an explicit `null` would otherwise fail the whole `/api/sync` decode.
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Deserialize the cipher list one cipher at a time, so a single cipher with a shape we
+/// don't understand is skipped (with a warning) instead of failing the entire sync and,
+/// at startup, crash-looping the operator.
+fn lenient_ciphers<'de, D>(d: D) -> Result<Vec<SyncCipher>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = null_as_default(d)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for value in raw {
+        let id = value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unknown>")
+            .to_owned();
+        match serde_json::from_value::<SyncCipher>(value) {
+            Ok(c) => out.push(c),
+            Err(e) => warn!(cipher_id = %id, err = %e, "failed to parse cipher; skipping"),
+        }
+    }
+    Ok(out)
+}
+
 /// Full response from `GET /api/sync`.
 #[derive(Debug, Deserialize)]
 pub struct SyncResponse {
     pub profile: SyncProfile,
+    #[serde(default, deserialize_with = "lenient_ciphers")]
     pub ciphers: Vec<SyncCipher>,
 }
 
@@ -50,9 +85,9 @@ pub struct SyncProfile {
     pub id: String,
     pub email: String,
     pub key: String,
-    #[serde(rename = "privateKey", default)]
+    #[serde(rename = "privateKey", default, deserialize_with = "null_as_default")]
     pub private_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub organizations: Vec<SyncOrganization>,
 }
 
@@ -88,7 +123,7 @@ pub struct SyncCipher {
     /// Set while the item is in the trash; `/api/sync` still returns such items.
     #[serde(rename = "deletedDate", default)]
     pub deleted_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<SyncField>,
 }
 
@@ -97,7 +132,7 @@ pub struct SyncLogin {
     pub username: Option<String>,
     pub password: Option<String>,
     pub uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub uris: Vec<SyncUri>,
 }
 
@@ -583,6 +618,26 @@ pub fn extract_value<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sync_response_tolerates_nulls_and_bad_ciphers() {
+        let json = r#"{
+            "profile": {"id": "u", "email": "e", "key": "k", "privateKey": null, "organizations": null},
+            "ciphers": [
+                {"id": "a", "type": 1, "organizationId": null, "name": "n", "notes": null,
+                 "login": {"username": null, "password": "p", "uri": null, "uris": null},
+                 "card": null, "fields": null},
+                {"id": "b", "type": "not-a-number", "name": "broken"}
+            ]
+        }"#;
+        let sync: super::SyncResponse = serde_json::from_str(json).expect("must decode");
+        assert_eq!(sync.ciphers.len(), 1);
+        assert_eq!(sync.ciphers[0].id, "a");
+        assert!(sync.ciphers[0].fields.is_empty());
+        assert!(sync.ciphers[0].login.as_ref().unwrap().uris.is_empty());
+        assert!(sync.profile.organizations.is_empty());
+        assert!(sync.profile.private_key.is_empty());
+    }
+
     use super::*;
     use crate::vault::crypto::SymmetricKey;
     use aes::Aes256;
