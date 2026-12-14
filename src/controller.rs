@@ -717,8 +717,8 @@ fn validate_target(spec: &VaultwardenSecretSpec) -> Result<(), String> {
 
 /// Build vault lookup requests from the spec.
 ///
-/// Per entry: `secretName` is preferred over the deprecated `vaultwardenSecret`;
-/// the entry's `vault` overrides `spec.defaultVault`; empty strings are unset.
+/// Per entry: `secretName` must not be empty; the entry's `vault` overrides
+/// `spec.defaultVault`; an empty vault is unset.
 /// The value comes from `field` or `customField`; with neither, `SecretSource::Default`.
 /// Every lookup is checked against the operator's access policy for `namespace`.
 /// `Err` carries a user-facing validation message.
@@ -733,22 +733,11 @@ fn build_requests(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let name = item.resolved_secret_name().ok_or_else(|| {
-                format!(
-                    "spec.data[{i}] (key {:?}): one of secretName or vaultwardenSecret must be set",
+            if item.secret_name.is_empty() {
+                return Err(format!(
+                    "spec.data[{i}] (key {:?}): secretName must not be empty",
                     item.key
-                )
-            })?;
-            if let (Some(new), Some(old)) = (
-                item.secret_name.as_deref(),
-                item.vaultwarden_secret.as_deref(),
-            ) {
-                if !new.is_empty() && !old.is_empty() && new != old {
-                    warn!(
-                        key = %item.key,
-                        "both secretName and vaultwardenSecret set and differ; using secretName"
-                    );
-                }
+                ));
             }
             let vault = item
                 .vault
@@ -767,7 +756,7 @@ fn build_requests(
             }
             .map_err(|e| format!("spec.data[{i}] (key {:?}): {e}", item.key))?;
             Ok(SecretRequest {
-                name: name.to_string(),
+                name: item.secret_name.clone(),
                 vault: vault.map(str::to_string),
                 source,
             })
@@ -961,7 +950,7 @@ mod tests {
 
     fn owner(kind: &str, name: &str, uid: &str) -> OwnerReference {
         OwnerReference {
-            api_version: "secrets.vaultwarden.io/v1alpha1".into(),
+            api_version: "secrets.vaultwarden.io/v1".into(),
             kind: kind.into(),
             name: name.into(),
             uid: uid.into(),
@@ -1310,22 +1299,8 @@ mod tests {
     }
 
     #[test]
-    fn test_build_requests_legacy_field() {
-        let s = spec("data:\n- key: a\n  vaultwardenSecret: legacy-item\n");
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].name, "legacy-item");
-    }
-
-    #[test]
-    fn test_build_requests_secret_name_wins_over_legacy() {
-        let s = spec("data:\n- key: a\n  secretName: new\n  vaultwardenSecret: old\n");
-        let reqs = build_requests(&s).unwrap();
-        assert_eq!(reqs[0].name, "new");
-    }
-
-    #[test]
-    fn test_build_requests_missing_name_errors() {
-        let s = spec("data:\n- key: a\n  secretName: item-a\n- key: b\n");
+    fn test_build_requests_empty_name_errors() {
+        let s = spec("data:\n- key: a\n  secretName: item-a\n- key: b\n  secretName: \"\"\n");
         let err = build_requests(&s).unwrap_err();
         assert!(err.contains("spec.data[1]"), "{err}");
         assert!(err.contains("\"b\""), "{err}");

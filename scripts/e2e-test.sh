@@ -3,9 +3,12 @@
 # cluster with a throwaway Vaultwarden, deploys the real Helm chart in HA
 # (replicaCount=2), and verifies:
 #   1. the happy path (reconcile produces the expected Secret) using
-#      password auth (VAULTWARDEN_EMAIL/PASSWORD), covering both the
-#      `secretName` field and its deprecated `vaultwardenSecret` alias, plus
+#      password auth (VAULTWARDEN_EMAIL/PASSWORD), covering `secretName` plus
 #      `field: username` / `field: password` selection from one item
+#   1a. the 1.0 upgrade: CRs created under the v0.5.1 CRD with the removed
+#      `vaultwardenSecret` alias are migrated to `secretName` at startup and
+#      sync; the deprecated v1alpha1 API still serves plain CRs (with a
+#      deprecation warning) and rejects new writes that use the alias
 #   2. vault (organization) scoping: an org and a same-named personal item
 #      with different values are seeded; a CR using `defaultVault`
 #      (case-insensitively) and a per-entry `vault` override must resolve the
@@ -307,6 +310,8 @@ step_deploy_operator() {
     --from-literal=VAULTWARDEN_PASSWORD="$TEST_PASSWORD" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
+  seed_legacy_crs
+
   helm upgrade --install vwo "$ROOT_DIR/charts/vaultwarden-operator" \
     --namespace vwo \
     --set image.repository="${IMAGE_TAG%%:*}" \
@@ -317,9 +322,8 @@ step_deploy_operator() {
     --wait --timeout=120s
 
   log "Applying test VaultwardenSecret CR"
-  kubectl create namespace app-test --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl apply -n app-test -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-secret
@@ -329,9 +333,6 @@ spec:
   data:
     - key: password
       secretName: test-secret
-    # Legacy spelling must keep working (deprecated alias for secretName).
-    - key: password_legacy
-      vaultwardenSecret: test-secret
     # One vault item supplying both halves of a credential pair.
     - key: field_username
       secretName: test-secret
@@ -347,8 +348,9 @@ EOF
 # ---------------------------------------------------------------------------
 step_verify_happy_path() {
   log "Verifying happy path"
-  for _ in $(seq 1 20); do
-    kubectl -n app-test get secret test-secret >/dev/null 2>&1 && break
+  # Allow for leader election, vault login, and the startup migration.
+  for _ in $(seq 1 60); do
+    [ "$(kubectl -n app-test get vaultwardensecret test-secret -o jsonpath='{.status.ready}' 2>/dev/null)" = "true" ] && break
     sleep 1
   done
 
@@ -364,17 +366,114 @@ step_verify_happy_path() {
   value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.password}' | base64 -d)"
   [ "$value" = "s3cr3t-value-123" ] || die "unexpected secret value: $value"
 
-  # The legacy vaultwardenSecret spelling must resolve to the same item.
-  value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.password_legacy}' | base64 -d)"
-  [ "$value" = "s3cr3t-value-123" ] || die "unexpected legacy-field secret value: $value"
-
   # Explicit `field` selection reads both login fields of the same item.
   value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.field_username}' | base64 -d)"
   [ "$value" = "myuser" ] || die "unexpected value for field: username: $value"
   value="$(kubectl -n app-test get secret test-secret -o jsonpath='{.data.field_password}' | base64 -d)"
   [ "$value" = "s3cr3t-value-123" ] || die "unexpected value for field: password: $value"
-  log "happy path OK (secretName, legacy vaultwardenSecret, and field selection match seeded vault item)"
+  log "happy path OK (secretName and field selection match seeded vault item)"
 }
+
+# ---------------------------------------------------------------------------
+# Step: upgrade from 0.5.1 (seeded before the chart is installed)
+# ---------------------------------------------------------------------------
+# Installs the v0.5.1 chart (CRD only, no operator pods) and creates a CR that uses
+# the `vaultwardenSecret` alias, as a cluster running 0.5.1 would have it. The
+# `helm upgrade --install` that follows then upgrades this release to 1.0.
+seed_legacy_crs() {
+  log "Seeding a pre-1.0 CR under the v0.5.1 chart"
+  mkdir -p "$WORKDIR/v0.5.1"
+  git -C "$ROOT_DIR" archive v0.5.1 charts/vaultwarden-operator | tar -x -C "$WORKDIR/v0.5.1"
+  helm install vwo "$WORKDIR/v0.5.1/charts/vaultwarden-operator" \
+    --namespace vwo \
+    --set replicaCount=0 \
+    --set networkPolicy.enabled=false \
+    --wait --timeout=120s >/dev/null
+  kubectl wait --for=condition=Established crd/vaultwardensecrets.secrets.vaultwarden.io --timeout=60s >/dev/null
+
+  kubectl create namespace app-test --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl apply -n app-test -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: legacy-alias
+  namespace: app-test
+spec:
+  data:
+    # Alias only: must become secretName.
+    - key: alias_only
+      vaultwardenSecret: test-secret
+    # Both set: secretName already won, so the alias is just dropped.
+    - key: both
+      secretName: test-secret
+      vaultwardenSecret: does-not-exist
+      field: username
+EOF
+}
+
+step_verify_legacy_migration() {
+  log "Verifying the startup migration of the vaultwardenSecret alias"
+  local stored data
+  stored="$(kubectl get crd vaultwardensecrets.secrets.vaultwarden.io -o jsonpath='{.status.storedVersions}')"
+  [[ "$stored" == *v1alpha1* && "$stored" == *'"v1"'* ]] || die "unexpected storedVersions: $stored"
+
+  # Read through v1alpha1, whose schema still has the alias, so a leftover would show.
+  data="$(kubectl -n app-test get vaultwardensecrets.v1alpha1.secrets.vaultwarden.io legacy-alias \
+    -o jsonpath='{.spec.data}' 2>/dev/null)"
+  [[ "$data" != *vaultwardenSecret* ]] || die "legacy-alias still uses vaultwardenSecret: $data"
+  data="$(kubectl -n app-test get vaultwardensecret legacy-alias -o jsonpath='{.spec.data[*].secretName}')"
+  [ "$data" = "test-secret test-secret" ] || die "unexpected secretName values after migration: $data"
+
+  wait_secret_value legacy-alias alias_only "s3cr3t-value-123"
+  wait_secret_value legacy-alias both "myuser"
+
+  local leader
+  leader="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+  kubectl -n vwo logs "$leader" | grep -q "migrated VaultwardenSecret" \
+    || die "leader $leader did not log the migration"
+  log "legacy migration OK"
+}
+
+step_verify_v1alpha1_api() {
+  log "Verifying the deprecated v1alpha1 API"
+  local out
+  if out="$(kubectl apply -n app-test -f - 2>&1 <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: legacy-rejected
+  namespace: app-test
+spec:
+  data:
+    - key: a
+      secretName: test-secret
+      vaultwardenSecret: test-secret
+EOF
+  )"; then
+    die "a v1alpha1 CR using vaultwardenSecret was accepted: $out"
+  fi
+  [[ "$out" == *"vaultwardenSecret was removed in 1.0; rename it to secretName"* ]] \
+    || die "rejection did not carry the CEL message: $out"
+
+  out="$(kubectl apply -n app-test -f - 2>&1 <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1alpha1
+kind: VaultwardenSecret
+metadata:
+  name: alpha-plain
+  namespace: app-test
+spec:
+  data:
+    - key: password
+      secretName: test-secret
+EOF
+  )" || die "plain v1alpha1 CR was rejected: $out"
+  [[ "$out" == *"deprecated and will be removed in a future release"* ]] \
+    || die "no deprecation warning for v1alpha1: $out"
+  wait_secret_value alpha-plain password "s3cr3t-value-123"
+  kubectl -n app-test delete vaultwardensecret alpha-plain --wait=true >/dev/null
+  log "v1alpha1 API OK (alias rejected, plain CR syncs with a deprecation warning)"
+}
+
 
 # ---------------------------------------------------------------------------
 # Step: vault (organization) scoping
@@ -384,7 +483,7 @@ step_verify_vault_scoping() {
   # defaultVault is deliberately lowercased to prove case-insensitive matching;
   # the second entry proves the per-entry vault override path.
   kubectl apply -n app-test -f - >/dev/null <<EOF
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-secret-scoped
@@ -424,7 +523,7 @@ EOF
 step_verify_vault_scoping_negative() {
   log "Verifying that a lookup scoped to a nonexistent vault fails the sync"
   kubectl apply -n app-test -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-secret-badvault
@@ -506,7 +605,7 @@ step_verify_refresh_on_miss() {
   log "Verifying a cache miss triggers an on-demand refresh instead of waiting for the background timer"
 
   kubectl apply -n app-test -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-secret-refresh-miss
@@ -584,7 +683,7 @@ EOF
   # Default (5m) syncInterval on purpose: nothing but the annotation should be
   # able to refresh this Secret within the windows asserted below.
   kubectl apply -n app-test -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-secret-force-sync
@@ -721,7 +820,7 @@ EOF
 
   # The annotation makes the first sync see the item created just above.
   kubectl apply -n app-test -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: test-sources
@@ -815,7 +914,7 @@ EOF
 
   kubectl create namespace argocd >/dev/null
   kubectl apply -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: repo-lugnote
@@ -901,7 +1000,7 @@ EOF
   kubectl -n argocd create secret generic repo-adopted --from-literal=theirs=x >/dev/null
   kubectl -n argocd label secret repo-adopted manual=keep >/dev/null
   kubectl apply -f - >/dev/null <<'EOF'
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: repo-adopted
@@ -1075,6 +1174,8 @@ main() {
   step_vaultwarden
   step_deploy_operator
   step_verify_happy_path
+  step_verify_legacy_migration
+  step_verify_v1alpha1_api
   step_verify_vault_scoping
   step_verify_vault_scoping_negative
   step_verify_status_error_clears

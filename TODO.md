@@ -35,7 +35,7 @@ Motivating case: an ArgoCD repository credential. ArgoCD only reads Secrets labe
 created by hand with kubectl instead of coming from Vaultwarden. With this, one CR does it:
 
 ```yaml
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: repo-lugnote
@@ -90,13 +90,22 @@ Release:
 
 ## 1.0.0: stable API
 
-- [ ] Run 0.5.x for a while before freezing the API
-- [ ] Graduate the CRD from `v1alpha1` to `v1`, with a migration path for existing CRs
-- [ ] Decide whether to drop the deprecated `vaultwardenSecret` alias
+- [x] Run 0.5.x for a while before freezing the API
+- [x] Graduate the CRD from `v1alpha1` to `v1`, with a migration path for existing CRs:
+      `v1` is the storage version, and `v1alpha1` is still served but deprecated
+- [x] Drop the deprecated `vaultwardenSecret` alias: the operator migrates existing CRs at startup,
+      and a CEL rule on `v1alpha1` rejects new writes that use it
+- [x] Version bump to 1.0.0, CRD regenerated, Helm copy synced, `kubeVersion` raised to 1.25
 
 ## 1.x: later
 
 - [ ] Prometheus metrics: failed syncs, last successful sync, vault cache age
 - [ ] Kubernetes Events for sync failures (RBAC already allows them)
+
+## Future
+
+- [ ] Remove `v1alpha1` (no release chosen yet). Before that, run a storage migration so every
+      CR is rewritten as `v1`, and trim the CRD's `status.storedVersions` to `["v1"]`.
+      The startup alias migration in `src/migrate.rs` can go at the same time.
 
 Not planned: templating, writing back to Vaultwarden.

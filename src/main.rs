@@ -15,6 +15,7 @@ mod crd;
 mod duration;
 mod health;
 mod leader;
+mod migrate;
 mod policy;
 mod vault;
 
@@ -241,6 +242,17 @@ async fn main() -> anyhow::Result<()> {
         vault: vault_client,
         policy: access_policy,
     });
+
+    // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
+    // the controller reads them as v1, which requires `secretName`.
+    match migrate::migrate_legacy_alias(kube_client.clone()).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            count = n,
+            "migrated VaultwardenSecrets from the vaultwardenSecret alias"
+        ),
+        Err(e) => warn!(err = %e, "VaultwardenSecret migration failed; continuing"),
+    }
 
     let vws_api: Api<VaultwardenSecret> = Api::all(kube_client.clone());
     let secrets_api: Api<k8s_openapi::api::core::v1::Secret> = Api::all(kube_client.clone());

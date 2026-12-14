@@ -14,7 +14,7 @@ Written in Rust using [kube-rs](https://github.com/kube-rs/kube).
 ## CRD
 
 ```yaml
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: my-app-secrets
@@ -31,8 +31,6 @@ spec:
 ```
 
 This creates a `Secret` named `my-app-secrets` in `my-app` with `DATABASE_PASSWORD` and `API_KEY` populated from vault.
-
-> `vaultwardenSecret` is a deprecated alias for `secretName` and keeps working for existing resources; when both are set, `secretName` wins.
 
 ### Vault scoping
 
@@ -80,7 +78,7 @@ the CR. A `Secret` managed by another controller is never taken over.
 reads repository credentials from Secrets with a certain label:
 
 ```yaml
-apiVersion: secrets.vaultwarden.io/v1alpha1
+apiVersion: secrets.vaultwarden.io/v1
 kind: VaultwardenSecret
 metadata:
   name: repo-my-app
@@ -129,6 +127,20 @@ between. Labels and annotations set by others are carried over. This also applie
 with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
 
 > **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, `adoptExistingSecret`, and `target`.
+
+#### Upgrading to 1.0.0
+
+- **The CRD is now `secrets.vaultwarden.io/v1`.** `v1alpha1` is still served, so existing manifests keep
+  applying, but it is deprecated and will be removed in a future release. `kubectl` prints a warning
+  when you use it. Change `apiVersion` to `secrets.vaultwarden.io/v1` in your manifests and GitOps repos.
+- **The `vaultwardenSecret` alias is gone; use `secretName`.** At startup, the operator rewrites
+  existing resources that still use it, moving the value to `secretName` (when both are set,
+  `secretName` already won and the alias is just removed). Each rewritten resource is logged. If you
+  then apply a manifest that still uses `vaultwardenSecret`, it is rejected with
+  `vaultwardenSecret was removed in 1.0; rename it to secretName`, so update those manifests too.
+  Otherwise a GitOps tool keeps failing to sync them.
+- **Kubernetes 1.25 or newer is required.** The rejection above relies on CEL validation rules.
+- Apply the new CRD before or together with the operator, as for every upgrade (`helm upgrade` does both).
 
 #### Upgrading to 0.5.0
 

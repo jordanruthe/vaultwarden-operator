@@ -26,7 +26,7 @@ the operator logs "using API-key (client_credentials) grant" at startup.
 Once the operator is running, create a VaultwardenSecret resource:
 
   cat <<EOF | kubectl apply -f -
-  apiVersion: secrets.vaultwarden.io/v1alpha1
+  apiVersion: secrets.vaultwarden.io/v1
   kind: VaultwardenSecret
   metadata:
     name: my-app-secrets

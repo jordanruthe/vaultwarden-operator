@@ -1,6 +1,6 @@
 [package]
 name = "vaultwarden-operator"
-version = "0.5.1"
+version = "1.0.0"
 edition = "2021"
 description = "Kubernetes operator that syncs Vaultwarden secrets into native Kubernetes Secrets"
 license = "MIT"
@@ -15,10 +15,11 @@ path = "src/crdgen.rs"
 
 [dependencies]
 # Kubernetes
-kube = { version = "0.97", features = ["runtime", "derive", "client", "rustls-tls", "unstable-runtime"] }
+kube = { version = "0.97", features = ["runtime", "derive", "client", "rustls-tls", "unstable-runtime", "jsonpatch"] }
 k8s-openapi = { version = "0.23", features = ["v1_31"] }
 schemars = { version = "0.8", features = ["chrono"] }
 kube-leader-election = "0.38"
+json-patch = "3"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

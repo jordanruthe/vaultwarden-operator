@@ -31,19 +31,8 @@ pub struct VaultwardenSecretDataItem {
     /// Key name in the resulting Kubernetes Secret.
     pub key: String,
     /// Item name to look up in Vaultwarden (full name, case-insensitive).
-    #[serde(
-        rename = "secretName",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub secret_name: Option<String>,
-    /// Deprecated: legacy alias for `secretName`. Ignored when `secretName` is set.
-    #[serde(
-        rename = "vaultwardenSecret",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub vaultwarden_secret: Option<String>,
+    #[serde(rename = "secretName")]
+    pub secret_name: String,
     /// Vault (Vaultwarden organization name) to search for this item.
     /// Overrides `spec.defaultVault`. When set, the lookup fails if the item
     /// is not found within that organization.
@@ -64,17 +53,6 @@ pub struct VaultwardenSecretDataItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub custom_field: Option<String>,
-}
-
-impl VaultwardenSecretDataItem {
-    /// Effective item name: `secretName` preferred, `vaultwardenSecret` fallback.
-    /// Empty strings are treated as unset.
-    pub fn resolved_secret_name(&self) -> Option<&str> {
-        self.secret_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.vaultwarden_secret.as_deref().filter(|s| !s.is_empty()))
-    }
 }
 
 /// Labels, annotations, and type of the managed Secret.
@@ -111,7 +89,7 @@ impl SecretTarget {
 #[derive(Debug, Clone, CustomResource, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "secrets.vaultwarden.io",
-    version = "v1alpha1",
+    version = "v1",
     kind = "VaultwardenSecret",
     namespaced,
     shortname = "vws",
@@ -224,33 +202,13 @@ mod tests {
     }
 
     #[test]
-    fn test_resolved_secret_name_secret_name_only() {
-        let i = item("key: k\nsecretName: my-item");
-        assert_eq!(i.resolved_secret_name(), Some("my-item"));
-    }
-
-    #[test]
-    fn test_resolved_secret_name_legacy_only() {
-        let i = item("key: k\nvaultwardenSecret: legacy-item");
-        assert_eq!(i.resolved_secret_name(), Some("legacy-item"));
-    }
-
-    #[test]
-    fn test_resolved_secret_name_prefers_secret_name() {
-        let i = item("key: k\nsecretName: new\nvaultwardenSecret: old");
-        assert_eq!(i.resolved_secret_name(), Some("new"));
-    }
-
-    #[test]
-    fn test_resolved_secret_name_neither() {
-        let i = item("key: k");
-        assert_eq!(i.resolved_secret_name(), None);
-    }
-
-    #[test]
-    fn test_resolved_secret_name_empty_falls_back() {
-        let i = item("key: k\nsecretName: \"\"\nvaultwardenSecret: old");
-        assert_eq!(i.resolved_secret_name(), Some("old"));
+    fn test_secret_name_required() {
+        assert_eq!(item("key: k\nsecretName: my-item").secret_name, "my-item");
+        let res: Result<VaultwardenSecretDataItem, _> = serde_yaml::from_str("key: k");
+        assert!(res.is_err());
+        let res: Result<VaultwardenSecretDataItem, _> =
+            serde_yaml::from_str("key: k\nvaultwardenSecret: legacy");
+        assert!(res.is_err());
     }
 
     #[test]
