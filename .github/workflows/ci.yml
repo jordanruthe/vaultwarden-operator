@@ -37,6 +37,10 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
+  audit:
+    name: Audit
+    uses: ./.github/workflows/audit.yml
+
   # ---------------------------------------------------------------------------
   # Build & push Docker image — native parallel runners
   # (push to main or version tags only)
@@ -44,7 +48,7 @@ jobs:
   docker-build:
     name: Build Image (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    needs: test
+    needs: [test, audit]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read

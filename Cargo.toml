@@ -30,25 +30,32 @@ tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 
 # HTTP
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "hickory-dns"] }
+# `rustls-no-provider`: main.rs installs ring, which kube uses too. Certificates are checked
+# against the system CA store, so the image needs ca-certificates.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "hickory-dns"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Crypto
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-hmac = "0.12"
-sha1 = "0.10"
-sha2 = "0.10"
-pbkdf2 = { version = "0.12", features = ["simple"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+pbkdf2 = { version = "0.13", features = ["sha2"] }
 argon2 = "0.5"
-hkdf = "0.12"
-rsa = { version = "0.9", features = ["sha2", "pkcs5"] }
-pkcs8 = { version = "0.10", features = ["pkcs5", "alloc"] }
+hkdf = "0.13"
+rsa = "0.10"
+pkcs8 = { version = "0.11", features = ["alloc"] }
 subtle = "2"
+# V2 encryption (src/vault/cose.rs)
+coset = "0.4"
+ciborium = "0.2"
+aes-gcm = "0.11"
+chacha20poly1305 = "0.11"
 base64 = "0.22"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
-rand = "0.8"
 thiserror = "1"
 anyhow = "1"
 tracing = "0.1"
@@ -59,3 +66,6 @@ gethostname = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+rand = "0.10"
+http = "1"
+tower = { version = "0.5", features = ["util"] }

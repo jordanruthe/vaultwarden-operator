@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # kube-client: only the `openssl-tls` feature is affected; we use `rustls-tls`.
+    # Remove when upgrading kube.
+    "RUSTSEC-2026-0600",
+]

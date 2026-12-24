@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled -}}
 ---
 # Restrict operator pod network access:
-# - Ingress: only health probes
+# - Ingress: only health probes and metrics
 # - Egress: DNS, Vaultwarden HTTPS, Kubernetes API
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

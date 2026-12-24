@@ -12,22 +12,46 @@ use kube::{
     Client, ResourceExt,
 };
 use serde_json::Value;
+use std::time::Duration;
 use tracing::{info, warn};
 
 const LEGACY_FIELD: &str = "vaultwardenSecret";
 const NAME_FIELD: &str = "secretName";
 
+const ATTEMPTS: u32 = 5;
+const RETRY_DELAY: Duration = Duration::from_secs(3);
+
 /// Rewrite every `VaultwardenSecret` that still uses the `vaultwardenSecret` alias, or
 /// that has a data entry without `secretName`. Returns how many were changed.
 ///
-/// A resource that can't be patched is logged and skipped, so one bad resource doesn't
-/// block startup. The next start tries it again.
+/// Fails if any are still left after several attempts. The operator must not start then:
+/// a single resource without `secretName` makes listing them all as `v1` fail, so nothing
+/// would sync, without any visible sign of it.
 pub async fn migrate_legacy_alias(client: Client) -> anyhow::Result<usize> {
+    let mut migrated = 0;
+    let mut attempt = 1;
+    loop {
+        let error = match migrate_once(&client, &mut migrated).await {
+            Ok(failed) if failed.is_empty() => return Ok(migrated),
+            Ok(failed) => anyhow::anyhow!("could not migrate {}", failed.join(", ")),
+            Err(e) => e,
+        };
+        if attempt == ATTEMPTS {
+            return Err(error);
+        }
+        warn!(attempt, err = %error, "VaultwardenSecret migration incomplete; retrying");
+        attempt += 1;
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+}
+
+/// One pass over all resources. Adds to `migrated` and returns those that failed.
+async fn migrate_once(client: &Client, migrated: &mut usize) -> anyhow::Result<Vec<String>> {
     let gvk = GroupVersionKind::gvk("secrets.vaultwarden.io", "v1alpha1", "VaultwardenSecret");
     let resource = ApiResource::from_gvk_with_plural(&gvk, "vaultwardensecrets");
     let all: Api<DynamicObject> = Api::all_with(client.clone(), &resource);
 
-    let mut migrated = 0;
+    let mut failed = Vec::new();
     for obj in all.list(&ListParams::default()).await?.items {
         let value = serde_json::to_value(&obj)?;
         let Some(patch) = migration_patch(&value) else {
@@ -49,15 +73,14 @@ pub async fn migrate_legacy_alias(client: Client) -> anyhow::Result<usize> {
                     %namespace, %name,
                     "migrated VaultwardenSecret: moved vaultwardenSecret to secretName"
                 );
-                migrated += 1;
+                *migrated += 1;
             }
-            Err(e) => warn!(
-                %namespace, %name, err = %e,
-                "could not migrate VaultwardenSecret; will retry on next start"
-            ),
+            // Deleted since it was listed.
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(e) => failed.push(format!("{namespace}/{name}: {e}")),
         }
     }
-    Ok(migrated)
+    Ok(failed)
 }
 
 /// JSON patch that moves the `vaultwardenSecret` alias of each data entry into
@@ -123,7 +146,69 @@ pub fn migration_patch(obj: &Value) -> Option<Patch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::{Method, Request, Response, StatusCode};
+    use kube::client::Body;
     use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+
+    /// API server with one legacy resource, whose first `conflicts` patches fail.
+    fn api_server(conflicts: u32) -> (Client, Arc<AtomicU32>) {
+        let patches = Arc::new(AtomicU32::new(0));
+        let seen = patches.clone();
+        let service = tower::service_fn(move |req: Request<Body>| {
+            let seen = seen.clone();
+            async move {
+                let legacy = json!({
+                    "apiVersion": "secrets.vaultwarden.io/v1alpha1",
+                    "kind": "VaultwardenSecret",
+                    "metadata": { "name": "old", "namespace": "ns", "resourceVersion": "7" },
+                    "spec": { "data": [{ "key": "a", "vaultwardenSecret": "x" }] }
+                });
+                let (status, body) = if req.method() == Method::PATCH {
+                    if seen.fetch_add(1, Ordering::SeqCst) < conflicts {
+                        let status = json!({
+                            "kind": "Status", "apiVersion": "v1", "metadata": {},
+                            "status": "Failure", "message": "changed", "reason": "Conflict",
+                            "code": 409
+                        });
+                        (StatusCode::CONFLICT, status)
+                    } else {
+                        (StatusCode::OK, legacy)
+                    }
+                } else {
+                    let list = json!({
+                        "apiVersion": "secrets.vaultwarden.io/v1alpha1",
+                        "kind": "VaultwardenSecretList",
+                        "metadata": { "resourceVersion": "7" },
+                        "items": [legacy]
+                    });
+                    (StatusCode::OK, list)
+                };
+                let body = Body::from(serde_json::to_vec(&body).unwrap());
+                let response = Response::builder().status(status).body(body).unwrap();
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        (Client::new(service, "default"), patches)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_patch_is_retried() {
+        let (client, patches) = api_server(2);
+        assert_eq!(migrate_legacy_alias(client).await.unwrap(), 1);
+        assert_eq!(patches.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leftover_resource_is_an_error() {
+        let (client, patches) = api_server(u32::MAX);
+        let err = migrate_legacy_alias(client).await.unwrap_err().to_string();
+        assert!(err.contains("ns/old"), "{err}");
+        assert_eq!(patches.load(Ordering::SeqCst), ATTEMPTS);
+    }
 
     fn apply(obj: &Value) -> Value {
         let mut out = obj.clone();

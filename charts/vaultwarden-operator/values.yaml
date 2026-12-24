@@ -96,7 +96,7 @@ resources:
     cpu: 200m
     memory: 256Mi
 
-# -- Port that the health server listens on.
+# -- Port that the health and metrics server listens on.
 healthPort: 8081
 
 livenessProbe:
@@ -110,11 +110,12 @@ readinessProbe:
 networkPolicy:
   # -- Enable the NetworkPolicy that restricts operator pod traffic.
   enabled: true
-  # -- Ports allowed for ingress (health probes).
+  # -- Ports allowed for ingress (health probes and Prometheus metrics).
   ingressPorts:
     - port: 8081
       protocol: TCP
-  # -- Ports allowed for egress.
+  # -- Ports allowed for egress. Add the port of your Vaultwarden instance if it isn't
+  # 443. For a Service inside the cluster, that is the port of the pod (targetPort).
   egressPorts:
     # DNS
     - port: 53

@@ -50,8 +50,25 @@ The CRD is templated and gated by `installCRDs` (default `true`), so Helm will u
 it alongside the chart. The CRD is annotated with `helm.sh/resource-policy: keep` to
 prevent accidental deletion of user resources on `helm uninstall`.
 
-Version 0.5.0 has breaking changes. Read
-[Upgrading to 0.5.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-050) first.
+Some versions have breaking changes. Read the notes for each one you upgrade past:
+
+- [Upgrading to 1.0.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-100):
+  the `vaultwardenSecret` alias is rejected, `v1alpha1` is deprecated, and Kubernetes 1.25 is required
+- [Upgrading to 0.5.0](https://github.com/jordanruthe/vaultwarden-operator#upgrading-to-050)
+
+## Metrics
+
+The operator serves Prometheus metrics on `/metrics` of the health port. To have Prometheus
+find the pods by annotation:
+
+```yaml
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8081"
+```
+
+See [Monitoring](https://github.com/jordanruthe/vaultwarden-operator#monitoring) for the metrics
+and alerts.
 
 ## Uninstalling
 
@@ -93,7 +110,7 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `resources.requests.memory` | string | `64Mi` | Memory request |
 | `resources.limits.cpu` | string | `200m` | CPU limit |
 | `resources.limits.memory` | string | `256Mi` | Memory limit |
-| `healthPort` | int | `8081` | Health server port |
+| `healthPort` | int | `8081` | Port of the health and metrics server |
 | `livenessProbe.initialDelaySeconds` | int | `15` | Liveness probe initial delay |
 | `livenessProbe.periodSeconds` | int | `20` | Liveness probe period |
 | `readinessProbe.initialDelaySeconds` | int | `5` | Readiness probe initial delay |

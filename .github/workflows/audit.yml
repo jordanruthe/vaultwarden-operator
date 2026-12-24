@@ -1,0 +1,30 @@
+name: Audit
+
+# Checks Cargo.lock against the RustSec advisory database. ci.yml calls this for pull
+# requests and releases; the schedule catches advisories published in between.
+# Accepted advisories are listed, with reasons, in .cargo/audit.toml.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit
+        run: cargo audit

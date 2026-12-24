@@ -15,13 +15,14 @@ mod crd;
 mod duration;
 mod health;
 mod leader;
+mod metrics;
 mod migrate;
 mod policy;
 mod vault;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kube::{
     api::Api,
     runtime::{controller::Controller, predicates, reflector, watcher, Predicate, WatchStreamExt},
@@ -30,8 +31,9 @@ use kube::{
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-use controller::{error_policy, force_sync_predicate, reconcile, Context};
+use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBackoff};
 use crd::VaultwardenSecret;
+use metrics::Metrics;
 use policy::AccessPolicy;
 use vault::initialize_vault_client;
 
@@ -64,11 +66,8 @@ fn env_duration(key: &str, default: Duration) -> Duration {
     }
 }
 
-fn required_env(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| {
-        eprintln!("FATAL: required env var {key} is not set");
-        std::process::exit(1);
-    })
+fn required_env(key: &str) -> anyhow::Result<String> {
+    std::env::var(key).map_err(|_| anyhow::anyhow!("required env var {key} is not set"))
 }
 
 fn optional_env(key: &str) -> Option<String> {
@@ -88,6 +87,14 @@ async fn main() -> anyhow::Result<()> {
         "starting vaultwarden-operator"
     );
 
+    // The TLS library leaves the choice of crypto provider to us; kube uses ring as well.
+    // It is deprecated only for lacking post-quantum key exchange. The alternative,
+    // aws-lc-rs, would add a large C build.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("no other TLS crypto provider is installed");
+
     // ---------------------------------------------------------------------------
     // Kubernetes client (early — needed for leader election and health probes)
     // ---------------------------------------------------------------------------
@@ -97,7 +104,8 @@ async fn main() -> anyhow::Result<()> {
     // Health probe server — started BEFORE leader election so standby replicas
     // pass liveness/readiness probes while waiting for the lease.
     // ---------------------------------------------------------------------------
-    tokio::spawn(health::serve());
+    let metrics = Arc::new(Metrics::default());
+    tokio::spawn(health::serve(metrics.clone()));
 
     // ---------------------------------------------------------------------------
     // Leader election
@@ -109,17 +117,81 @@ async fn main() -> anyhow::Result<()> {
     // Once `acquire` returns, this process is the active leader.
     // ---------------------------------------------------------------------------
     let leader_cfg = leader::LeaderConfig::from_env(&kube_client);
-    let lease_lock = leader::acquire(kube_client.clone(), &leader_cfg).await;
+    let lease_lock = Arc::new(leader::acquire(kube_client.clone(), &leader_cfg).await);
+
+    // ---------------------------------------------------------------------------
+    // Lease renewal task
+    //
+    // Started right after winning the lease: startup below (vault login with retries,
+    // migration) can outlast the lease TTL, and a second replica would take over.
+    //
+    // When leadership is lost (or renewal fails too many times) `keep_renewing`
+    // returns, signalling via a oneshot channel so the operator shuts down.
+    // ---------------------------------------------------------------------------
+    let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel::<()>();
+    let lease_lock_renew = lease_lock.clone();
+    tokio::spawn(async move {
+        leader::keep_renewing(&lease_lock_renew, &leader_cfg).await;
+        let _ = lease_lost_tx.send(());
+    });
+
+    // ---------------------------------------------------------------------------
+    // Graceful shutdown future
+    //
+    // Startup and the controller stop when EITHER:
+    //   - SIGTERM/SIGINT is received (normal pod termination / rollout), or
+    //   - the lease is lost (lease_lost_rx fires).
+    // ---------------------------------------------------------------------------
+    let shutdown = async move {
+        tokio::select! {
+            _ = sigterm_or_ctrlc() => {
+                info!("signal received; shutting down");
+            }
+            _ = async { lease_lost_rx.await.ok(); } => {
+                warn!("leadership lost; shutting down and exiting");
+            }
+        }
+    }
+    .boxed()
+    .shared();
 
     info!("running as leader; initializing vault client");
+    let result = tokio::select! {
+        started = start(&kube_client, metrics) => match started {
+            Ok(started) => {
+                run_controller(started, shutdown).await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        _ = shutdown.clone() => Ok(()),
+    };
 
+    // Best-effort step-down, so that a successor can acquire the lease immediately. If
+    // leadership was lost, the renewal task already did this.
+    if let Err(e) = lease_lock.step_down().await {
+        warn!(err = %e, "step_down on exit failed (non-fatal)");
+    }
+
+    result
+}
+
+/// What `start` hands over to `run_controller`.
+struct Started {
+    ctx: Context,
+    cache_refresh_interval: Duration,
+}
+
+/// Everything the leader does before the controller can run: read the configuration, log
+/// in to Vaultwarden, and migrate old resources.
+async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<Started> {
     // ---------------------------------------------------------------------------
     // Configuration from environment (only read after becoming leader so standby
     // pods don't need vault credentials or establish Vaultwarden sessions)
     // ---------------------------------------------------------------------------
-    let vault_url = required_env("VAULTWARDEN_URL");
-    let vault_email = required_env("VAULTWARDEN_EMAIL");
-    let vault_password = required_env("VAULTWARDEN_PASSWORD");
+    let vault_url = required_env("VAULTWARDEN_URL")?;
+    let vault_email = required_env("VAULTWARDEN_EMAIL")?;
+    let vault_password = required_env("VAULTWARDEN_PASSWORD")?;
     let client_id = optional_env("VAULTWARDEN_CLIENT_ID");
     let client_secret = optional_env("VAULTWARDEN_CLIENT_SECRET");
     match (client_id.is_some(), client_secret.is_some()) {
@@ -153,6 +225,8 @@ async fn main() -> anyhow::Result<()> {
         "vault cache refresh intervals configured"
     );
 
+    metrics.set_leader(cache_refresh_interval);
+
     // A broken policy must stop the operator: ignoring it would allow everything.
     let access_policy = AccessPolicy::parse(optional_env("VAULT_ACCESS_POLICY").as_deref())
         .map_err(|e| anyhow::anyhow!("invalid VAULT_ACCESS_POLICY: {e}"))?;
@@ -172,10 +246,45 @@ async fn main() -> anyhow::Result<()> {
         client_id,
         client_secret,
         cache_min_refresh_interval,
+        metrics.clone(),
     )
     .await?;
 
-    info!("vault client ready; starting controller");
+    info!("vault client ready");
+
+    // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
+    // the controller reads them as v1, which requires `secretName`.
+    let migrated = migrate::migrate_legacy_alias(kube_client.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("VaultwardenSecret migration failed: {e}"))?;
+    if migrated > 0 {
+        info!(
+            count = migrated,
+            "migrated VaultwardenSecrets from the vaultwardenSecret alias"
+        );
+    }
+
+    Ok(Started {
+        ctx: Context {
+            client: kube_client.clone(),
+            vault: vault_client,
+            policy: access_policy,
+            metrics,
+            retries: RetryBackoff::default(),
+        },
+        cache_refresh_interval,
+    })
+}
+
+/// Run the background refreshes and the controller until `shutdown` resolves.
+async fn run_controller(
+    started: Started,
+    shutdown: impl Future<Output = ()> + Send + Sync + 'static,
+) {
+    let Started {
+        ctx,
+        cache_refresh_interval,
+    } = started;
 
     // ---------------------------------------------------------------------------
     // Background tasks: token refresh + vault cache refresh
@@ -183,13 +292,13 @@ async fn main() -> anyhow::Result<()> {
     // Use a watch channel as a cancellation signal.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let vc_token = vault_client.clone();
+    let vc_token = ctx.vault.clone();
     let token_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         vc_token.start_token_refresh(token_rx).await;
     });
 
-    let vc_cache = vault_client.clone();
+    let vc_cache = ctx.vault.clone();
     let cache_rx = shutdown_rx.clone();
     tokio::spawn(async move {
         vc_cache
@@ -198,64 +307,11 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // ---------------------------------------------------------------------------
-    // Lease renewal task
-    //
-    // Spawn a task that renews the lease on a tight loop. When leadership is
-    // lost (or renewal fails too many times) `keep_renewing` returns, signalling
-    // via a oneshot channel so the controller shuts down.
-    // ---------------------------------------------------------------------------
-    let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel::<()>();
-    let lease_lock_arc = Arc::new(lease_lock);
-    let lease_lock_renew = lease_lock_arc.clone();
-
-    tokio::spawn(async move {
-        leader::keep_renewing(&lease_lock_renew, &leader_cfg).await;
-        // Signal: leadership lost. The controller's shutdown future will resolve.
-        let _ = lease_lost_tx.send(());
-    });
-
-    // ---------------------------------------------------------------------------
-    // Graceful shutdown future
-    //
-    // The controller stops when EITHER:
-    //   - SIGTERM/SIGINT is received (normal pod termination / rollout), or
-    //   - the lease is lost (lease_lost_rx fires).
-    //
-    // We fuse both into a single future for `graceful_shutdown_on`.
-    // ---------------------------------------------------------------------------
-    let shutdown_signal = async move {
-        tokio::select! {
-            _ = sigterm_or_ctrlc() => {
-                info!("signal received; shutting down controller");
-            }
-            _ = async { lease_lost_rx.await.ok(); } => {
-                tracing::warn!("leadership lost; shutting down controller and exiting");
-            }
-        }
-    };
-
-    // ---------------------------------------------------------------------------
     // Controller
     // ---------------------------------------------------------------------------
-    let ctx = Arc::new(Context {
-        client: kube_client.clone(),
-        vault: vault_client,
-        policy: access_policy,
-    });
-
-    // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
-    // the controller reads them as v1, which requires `secretName`.
-    match migrate::migrate_legacy_alias(kube_client.clone()).await {
-        Ok(0) => {}
-        Ok(n) => info!(
-            count = n,
-            "migrated VaultwardenSecrets from the vaultwardenSecret alias"
-        ),
-        Err(e) => warn!(err = %e, "VaultwardenSecret migration failed; continuing"),
-    }
-
-    let vws_api: Api<VaultwardenSecret> = Api::all(kube_client.clone());
-    let secrets_api: Api<k8s_openapi::api::core::v1::Secret> = Api::all(kube_client.clone());
+    info!("starting controller");
+    let vws_api: Api<VaultwardenSecret> = Api::all(ctx.client.clone());
+    let secrets_api: Api<k8s_openapi::api::core::v1::Secret> = Api::all(ctx.client.clone());
 
     // Use a combined predicate to filter the VaultwardenSecret watch stream.
     // This prevents the controller from re-reconciling on its own status writes,
@@ -286,8 +342,8 @@ async fn main() -> anyhow::Result<()> {
 
     Controller::for_stream(vws_stream, reader)
         .owns(secrets_api, watcher::Config::default())
-        .graceful_shutdown_on(shutdown_signal)
-        .run(reconcile, error_policy, ctx)
+        .graceful_shutdown_on(shutdown)
+        .run(reconcile, error_policy, Arc::new(ctx))
         .for_each(|result| async move {
             match result {
                 Ok(obj) => tracing::debug!(?obj, "reconciled"),
@@ -303,15 +359,6 @@ async fn main() -> anyhow::Result<()> {
 
     info!("controller stopped; shutting down background tasks");
     let _ = shutdown_tx.send(true);
-
-    // Best-effort step-down: if leadership was lost the renewal task already
-    // called step_down(); on a normal SIGTERM we call it here to let a successor
-    // acquire the lease immediately.
-    if let Err(e) = lease_lock_arc.step_down().await {
-        tracing::warn!(err = %e, "step_down on exit failed (non-fatal)");
-    }
-
-    Ok(())
 }
 
 /// Returns a future that resolves on SIGTERM (unix) or ctrl-c.

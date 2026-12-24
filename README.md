@@ -4,6 +4,9 @@ A Kubernetes operator that syncs secrets from a [Vaultwarden](https://github.com
 
 Written in Rust using [kube-rs](https://github.com/kube-rs/kube).
 
+> **Vaultwarden 1.38 and newer** needs operator version 0.6.0 or newer; older versions can't log in.
+> Accounts with "V2 encryption", the default for accounts created since Vaultwarden 1.38, are supported.
+
 ## How it works
 
 1. The operator authenticates with Vaultwarden once at startup using a single user account (standard Bitwarden auth — **not** the admin token).
@@ -135,10 +138,13 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
   when you use it. Change `apiVersion` to `secrets.vaultwarden.io/v1` in your manifests and GitOps repos.
 - **The `vaultwardenSecret` alias is gone; use `secretName`.** At startup, the operator rewrites
   existing resources that still use it, moving the value to `secretName` (when both are set,
-  `secretName` already won and the alias is just removed). Each rewritten resource is logged. If you
+  `secretName` already won and the alias is just removed). Each rewritten resource is logged. If one
+  can't be rewritten, the operator exits with an error that names it, and tries again on restart. If you
   then apply a manifest that still uses `vaultwardenSecret`, it is rejected with
   `vaultwardenSecret was removed in 1.0; rename it to secretName`, so update those manifests too.
   Otherwise a GitOps tool keeps failing to sync them.
+- **You can't simply go back to a 0.x release.** The cluster stores resources as `v1` from now on, and
+  Kubernetes rejects the CRD of older releases, which doesn't have that version.
 - **Kubernetes 1.25 or newer is required.** The rejection above relies on CEL validation rules.
 - Apply the new CRD before or together with the operator, as for every upgrade (`helm upgrade` does both).
 
@@ -238,6 +244,42 @@ With neither set, the entry uses the first of these that isn't empty:
 
 If none of them has a value, the sync fails. Any other custom field needs `customField`.
 
+## Monitoring
+
+If Vaultwarden becomes unreachable, or its password changes, the operator keeps syncing from its
+last copy of the vault. Existing resources **stay `Ready`**, but changes in Vaultwarden no longer
+arrive. Only the metrics and the operator's log show this, so alert on the metrics.
+
+`/metrics` on port 8081 serves Prometheus metrics. They include the names and namespaces of your
+`VaultwardenSecret`s, but no vault data. Only the leader reports more than the first one:
+
+| Metric | Meaning |
+|---|---|
+| `vaultwarden_operator_leader` | 1 on the leader, 0 on standby replicas |
+| `vaultwarden_operator_vault_last_refresh_timestamp_seconds` | Last successful fetch from Vaultwarden |
+| `vaultwarden_operator_vault_refresh_interval_seconds` | Configured background fetch interval |
+| `vaultwarden_operator_vault_refresh_failures_total` | Failed fetches from Vaultwarden |
+| `vaultwarden_operator_syncs_total{result}` | Syncs by result: `success` or `error` |
+| `vaultwarden_operator_secret_ready{namespace,name}` | Whether the last sync of this resource succeeded |
+| `vaultwarden_operator_secret_last_success_timestamp_seconds{namespace,name}` | Last successful sync since this leader started |
+
+Useful alert expressions:
+
+```promql
+# The copy of the vault is stale.
+time() - vaultwarden_operator_vault_last_refresh_timestamp_seconds
+  > 3 * vaultwarden_operator_vault_refresh_interval_seconds
+
+# A resource doesn't sync.
+vaultwarden_operator_secret_ready == 0
+
+# No replica is running as leader.
+absent(vaultwarden_operator_leader == 1)
+```
+
+The operator also publishes Kubernetes Events on a `VaultwardenSecret` when its sync starts failing,
+fails for a different reason, or recovers. `kubectl describe vws <name>` shows them.
+
 ## Install via Helm
 
 The easiest way to deploy the operator is via the Helm chart published on GitHub Pages.
@@ -326,7 +368,10 @@ src/
   crd.rs           VaultwardenSecret CRD types (kube-derive + schemars)
   controller.rs    Reconciler: finalizer, vault fetch, Secret ownership + write, status
   policy.rs        Namespace -> vault access policy
-  health.rs        /healthz + /readyz HTTP server on :8081
+  health.rs        /healthz, /readyz, and /metrics HTTP server on :8081
+  leader.rs        Leader election with a Lease
+  metrics.rs       Prometheus metrics
+  migrate.rs       Startup migration of pre-1.0 resources
   vault/
     mod.rs         VaultClient: shared session, cached vault, fetch_secrets()
     auth.rs        Prelogin, password/API-key grants, token refresh
@@ -337,7 +382,12 @@ src/
 
 ## Notes
 
-- **Single replica** — the operator does not implement leader election. Run one replica.
+- **Leader election** — you can run several replicas for high availability. One is active; the others take over if it goes away.
 - **All-or-nothing fetch** — if any vault item listed in a CR is not found, the entire sync fails and no partial Secret is written.
 - **Vault cache** — the decrypted vault is refreshed in the background every 5 minutes. Reconciles read from this cache (no per-reconcile HTTP sync).
-- The operator does **not** expose vault data over HTTP — the health server on `:8081` has only `/healthz` and `/readyz`.
+- **TLS** — Vaultwarden's certificate is checked against the CA certificates in the image. For a private CA, mount a bundle and point `SSL_CERT_FILE` at it.
+- The operator does **not** expose vault data over HTTP — the server on `:8081` has only `/healthz`, `/readyz`, and `/metrics`.
+
+## License
+
+[MIT](LICENSE)

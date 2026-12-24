@@ -5,7 +5,7 @@
 #   1. the happy path (reconcile produces the expected Secret) using
 #      password auth (VAULTWARDEN_EMAIL/PASSWORD), covering `secretName` plus
 #      `field: username` / `field: password` selection from one item
-#   1a. the 1.0 upgrade: CRs created under the v0.5.1 CRD with the removed
+#   1a. the 1.0 upgrade: CRs created under the v0.6.0 CRD with the removed
 #      `vaultwardenSecret` alias are migrated to `secretName` at startup and
 #      sync; the deprecated v1alpha1 API still serves plain CRs (with a
 #      deprecation warning) and rejects new writes that use the alias
@@ -40,6 +40,12 @@
 #      and annotations while hand-added ones survive, rejected labels, recreating the
 #      Secret on a type change, and applying the target to an adopted Secret
 #  11. the namespace access policy: an unscoped CR is denied, an allowed one syncs
+#  12. monitoring: /metrics on the leader and a standby, and Events for a sync that
+#      fails and recovers
+#  13. the NetworkPolicy: everything above runs with it enabled (plus port 80 for the
+#      throwaway Vaultwarden), and a port it doesn't list is blocked
+#  14. V2 encryption: a second account, created on the new Vaultwarden, is used for
+#      password and API-key login and for syncing personal and organization items
 #
 # Nothing here touches any real/production cluster or Vaultwarden instance;
 # everything is created in and torn down with a dedicated kind cluster.
@@ -62,7 +68,13 @@ IMAGE_TAG="vaultwarden-operator:e2e"
 TEST_EMAIL="test@example.com"
 TEST_NAME="Test User"
 TEST_PASSWORD="CorrectHorseBatteryStaple1!"
+# Created on VAULTWARDEN_NEW, so it uses V2 encryption. Same password.
+V2_EMAIL="v2@example.com"
 ORG_NAME="Kubernetes Secrets"
+# The account is created on the older version and the server then upgraded, as existing
+# installations do. It keeps the previous encryption; see V2_EMAIL for the new one.
+VAULTWARDEN_OLD="vaultwarden/server:1.37.5"
+VAULTWARDEN_NEW="vaultwarden/server:1.38.0"
 
 # Dynamically allocated (not hardcoded) so this doesn't collide with an
 # unrelated service already bound to a fixed port on a shared dev machine --
@@ -93,6 +105,10 @@ for arg in "$@"; do
 done
 
 WORKDIR="$(mktemp -d)"
+# Keep the kubectl context and the Bitwarden CLI login of whoever runs this untouched.
+export KUBECONFIG="$WORKDIR/kubeconfig"
+export BITWARDENCLI_APPDATA_DIR="$WORKDIR/bw"
+mkdir -p "$BITWARDENCLI_APPDATA_DIR"
 PORT_FORWARD_PID=""
 TLS_PROXY_PID=""
 
@@ -103,6 +119,13 @@ die()  { printf '\033[1;31mFATAL:\033[0m %s\n' "$*" >&2; exit 1; }
 cleanup() {
   local status=$?
   set +e
+  if [ "$status" -ne 0 ] && [ -s "$KUBECONFIG" ]; then
+    log "Failed; state of the operator:"
+    kubectl get pods -A
+    kubectl get vaultwardensecrets -A -o wide
+    kubectl -n vwo logs -l app.kubernetes.io/instance=vwo --prefix --tail=60
+    kubectl -n vwo logs -l app.kubernetes.io/instance=vwo --prefix --tail=30 --previous 2>/dev/null
+  fi
   [ -n "$PORT_FORWARD_PID" ] && kill "$PORT_FORWARD_PID" 2>/dev/null
   [ -n "$TLS_PROXY_PID" ] && kill "$TLS_PROXY_PID" 2>/dev/null
   if [ "$KEEP" = false ]; then
@@ -111,7 +134,11 @@ cleanup() {
   else
     warn "Leaving kind cluster '$CLUSTER_NAME' running (--keep). Delete with: kind delete cluster --name $CLUSTER_NAME"
   fi
-  rm -rf "$WORKDIR"
+  if [ "$KEEP" = false ]; then
+    rm -rf "$WORKDIR"
+  else
+    warn "Reach the cluster with: export KUBECONFIG=$KUBECONFIG (delete $WORKDIR when done)"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -137,13 +164,11 @@ step_prereqs() {
     KIND="$(go env GOPATH)/bin/kind"
   fi
 
-  if ! command -v bw >/dev/null 2>&1; then
-    log "Installing Bitwarden CLI (bw) via npm -g"
-    npm install -g @bitwarden/cli >/dev/null
-  fi
-
   log "Installing e2e Node helper dependencies"
   (cd "$E2E_DIR" && npm install --no-audit --no-fund >/dev/null)
+  # Includes the Bitwarden CLI: Vaultwarden rejects versions that are too old, such as a
+  # globally installed one may be.
+  export PATH="$E2E_DIR/node_modules/.bin:$PATH"
   (cd "$E2E_DIR" && npx --yes playwright install chromium >/dev/null)
 }
 
@@ -174,13 +199,42 @@ step_cluster_and_image() {
   "$KIND" load docker-image "$IMAGE_TAG" --name "$CLUSTER_NAME"
 }
 
+# Forwards VW_HTTP_PORT to the current Vaultwarden pod, replacing an earlier forward.
+port_forward_vaultwarden() {
+  log "Port-forwarding Vaultwarden locally"
+  if [ -n "$PORT_FORWARD_PID" ]; then
+    kill "$PORT_FORWARD_PID" 2>/dev/null || true
+    wait "$PORT_FORWARD_PID" 2>/dev/null || true
+  fi
+  kubectl -n vw port-forward svc/vaultwarden "${VW_HTTP_PORT}:80" >"$WORKDIR/port-forward.log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  local vw_ready=false
+  for _ in $(seq 1 45); do
+    curl -sf "http://127.0.0.1:${VW_HTTP_PORT}/" >/dev/null 2>&1 && { vw_ready=true; break; }
+    kill -0 "$PORT_FORWARD_PID" 2>/dev/null || die "port-forward to vaultwarden died; log:
+$(cat "$WORKDIR/port-forward.log")"
+    sleep 1
+  done
+  [ "$vw_ready" = true ] || die "vaultwarden not reachable via port-forward after 45s; log:
+$(cat "$WORKDIR/port-forward.log")"
+}
+
 # ---------------------------------------------------------------------------
 # Step: throwaway Vaultwarden + seed a test item
 # ---------------------------------------------------------------------------
 step_vaultwarden() {
   log "Deploying throwaway Vaultwarden (namespace vw)"
   kubectl create namespace vw --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  kubectl apply -n vw -f - >/dev/null <<'EOF'
+  kubectl apply -n vw -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: vw
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -188,6 +242,7 @@ metadata:
   namespace: vw
 spec:
   replicas: 1
+  strategy: { type: Recreate }
   selector:
     matchLabels: { app: vaultwarden }
   template:
@@ -196,16 +251,17 @@ spec:
     spec:
       containers:
         - name: vaultwarden
-          image: vaultwarden/server:latest
+          image: $VAULTWARDEN_OLD
           env:
             - { name: SIGNUPS_ALLOWED, value: "true" }
             - { name: WEBSOCKET_ENABLED, value: "false" }
           ports:
             - containerPort: 80
+          readinessProbe: { httpGet: { path: /alive, port: 80 }, periodSeconds: 1 }
           volumeMounts:
             - { name: data, mountPath: /data }
       volumes:
-        - { name: data, emptyDir: {} }
+        - { name: data, persistentVolumeClaim: { claimName: data } }
 ---
 apiVersion: v1
 kind: Service
@@ -219,18 +275,7 @@ spec:
 EOF
   kubectl -n vw rollout status deployment/vaultwarden --timeout=120s
 
-  log "Port-forwarding Vaultwarden locally"
-  kubectl -n vw port-forward svc/vaultwarden "${VW_HTTP_PORT}:80" >"$WORKDIR/port-forward.log" 2>&1 &
-  PORT_FORWARD_PID=$!
-  local vw_ready=false
-  for _ in $(seq 1 45); do
-    curl -sf "http://127.0.0.1:${VW_HTTP_PORT}/" >/dev/null 2>&1 && { vw_ready=true; break; }
-    kill -0 "$PORT_FORWARD_PID" 2>/dev/null || die "port-forward to vaultwarden died; log:
-$(cat "$WORKDIR/port-forward.log")"
-    sleep 1
-  done
-  [ "$vw_ready" = true ] || die "vaultwarden not reachable via port-forward after 45s; log:
-$(cat "$WORKDIR/port-forward.log")"
+  port_forward_vaultwarden
 
   # The web vault signup flow refuses plain HTTP even on loopback, so front
   # the throwaway instance with a self-signed TLS proxy purely to satisfy it.
@@ -299,6 +344,16 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Step: upgrade Vaultwarden, keeping the account and items seeded above
+# ---------------------------------------------------------------------------
+step_upgrade_vaultwarden() {
+  log "Upgrading Vaultwarden to $VAULTWARDEN_NEW"
+  kubectl -n vw set image deployment/vaultwarden vaultwarden="$VAULTWARDEN_NEW" >/dev/null
+  kubectl -n vw rollout status deployment/vaultwarden --timeout=180s
+  port_forward_vaultwarden
+}
+
+# ---------------------------------------------------------------------------
 # Step: deploy operator via the real Helm chart (HA)
 # ---------------------------------------------------------------------------
 step_deploy_operator() {
@@ -318,7 +373,7 @@ step_deploy_operator() {
     --set image.tag="${IMAGE_TAG##*:}" \
     --set image.pullPolicy=IfNotPresent \
     --set replicaCount=2 \
-    --set networkPolicy.enabled=false \
+    --set-json 'networkPolicy.egressPorts=[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"},{"port":80,"protocol":"TCP"},{"port":6443,"protocol":"TCP"}]' \
     --wait --timeout=120s
 
   log "Applying test VaultwardenSecret CR"
@@ -375,16 +430,16 @@ step_verify_happy_path() {
 }
 
 # ---------------------------------------------------------------------------
-# Step: upgrade from 0.5.1 (seeded before the chart is installed)
+# Step: upgrade from 0.6.0 (seeded before the chart is installed)
 # ---------------------------------------------------------------------------
-# Installs the v0.5.1 chart (CRD only, no operator pods) and creates a CR that uses
-# the `vaultwardenSecret` alias, as a cluster running 0.5.1 would have it. The
+# Installs the v0.6.0 chart (CRD only, no operator pods) and creates a CR that uses
+# the `vaultwardenSecret` alias, as a cluster running 0.6.0 would have it. The
 # `helm upgrade --install` that follows then upgrades this release to 1.0.
 seed_legacy_crs() {
-  log "Seeding a pre-1.0 CR under the v0.5.1 chart"
-  mkdir -p "$WORKDIR/v0.5.1"
-  git -C "$ROOT_DIR" archive v0.5.1 charts/vaultwarden-operator | tar -x -C "$WORKDIR/v0.5.1"
-  helm install vwo "$WORKDIR/v0.5.1/charts/vaultwarden-operator" \
+  log "Seeding a pre-1.0 CR under the v0.6.0 chart"
+  mkdir -p "$WORKDIR/v0.6.0"
+  git -C "$ROOT_DIR" archive v0.6.0 charts/vaultwarden-operator | tar -x -C "$WORKDIR/v0.6.0"
+  helm install vwo "$WORKDIR/v0.6.0/charts/vaultwarden-operator" \
     --namespace vwo \
     --set replicaCount=0 \
     --set networkPolicy.enabled=false \
@@ -591,6 +646,78 @@ step_verify_status_error_clears() {
 
   kubectl -n app-test delete vaultwardensecret test-secret-badvault --wait=false >/dev/null
   log "status.lastSyncError clears OK (no longer sticks around after the sync that fixed it)"
+}
+
+# ---------------------------------------------------------------------------
+# Step: metrics and Events (uses the CR that the two steps before broke and fixed)
+# ---------------------------------------------------------------------------
+pod_metrics() {
+  kubectl get --raw "/api/v1/namespaces/vwo/pods/$1:8081/proxy/metrics"
+}
+
+step_verify_monitoring() {
+  log "Verifying metrics and Events"
+  local leader pod out reason seen
+  leader="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}')"
+  for pod in $(kubectl -n vwo get pods -l app.kubernetes.io/instance=vwo -o jsonpath='{.items[*].metadata.name}'); do
+    out="$(pod_metrics "$pod")"
+    if [ "$pod" = "$leader" ]; then
+      for line in 'vaultwarden_operator_leader 1' \
+        'vaultwarden_operator_vault_refresh_interval_seconds 300' \
+        'vaultwarden_operator_secret_ready{namespace="app-test",name="test-secret"} 1'; do
+        grep -qxF "$line" <<<"$out" || die "leader metrics lack '$line':
+$out"
+      done
+      grep -q '^vaultwarden_operator_vault_last_refresh_timestamp_seconds [0-9]' <<<"$out" \
+        || die "leader metrics lack the vault refresh time"
+      grep -q '^vaultwarden_operator_syncs_total{result="error"} [1-9]' <<<"$out" \
+        || die "leader metrics did not count the failed sync"
+    else
+      grep -qxF 'vaultwarden_operator_leader 0' <<<"$out" || die "standby $pod reports to be leader"
+    fi
+  done
+
+  for reason in SyncFailed SyncRecovered; do
+    seen=""
+    for _ in $(seq 1 20); do
+      seen="$(kubectl -n app-test get events -o name \
+        --field-selector "involvedObject.name=test-secret-badvault,reason=$reason")"
+      [ -n "$seen" ] && break
+      sleep 1
+    done
+    [ -n "$seen" ] || die "no $reason Event for test-secret-badvault"
+  done
+  log "metrics and Events OK"
+}
+
+# ---------------------------------------------------------------------------
+# Step: NetworkPolicy
+# ---------------------------------------------------------------------------
+# The operator already works under the policy. Check that it is really enforced, with a
+# pod that has the operator's labels.
+step_verify_network_policy() {
+  log "Verifying that the NetworkPolicy is enforced"
+  local dns_ip
+  dns_ip="$(kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}')"
+  kubectl -n vwo run netpol-probe --image=busybox:1.38 --restart=Never \
+    --labels=app.kubernetes.io/name=vaultwarden-operator,app.kubernetes.io/instance=vwo \
+    --command -- sleep 600 >/dev/null
+  kubectl run netpol-control -n default --image=busybox:1.38 --restart=Never \
+    --command -- sleep 600 >/dev/null
+  kubectl -n vwo wait --for=condition=Ready pod/netpol-probe --timeout=60s >/dev/null
+  kubectl -n default wait --for=condition=Ready pod/netpol-control --timeout=60s >/dev/null
+
+  # CoreDNS serves metrics on 9153, which the policy doesn't list.
+  kubectl -n default exec netpol-control -- nc -z -w 3 "$dns_ip" 9153 \
+    || die "port 9153 is not reachable even without the policy (test invalid)"
+  kubectl -n vwo exec netpol-probe -- nc -z -w 3 "$dns_ip" 53 \
+    || die "the NetworkPolicy blocks DNS"
+  if kubectl -n vwo exec netpol-probe -- nc -z -w 3 "$dns_ip" 9153 2>/dev/null; then
+    die "the NetworkPolicy does not block port 9153"
+  fi
+  kubectl -n vwo delete pod netpol-probe --now >/dev/null
+  kubectl -n default delete pod netpol-control --now >/dev/null
+  log "NetworkPolicy OK"
 }
 
 # ---------------------------------------------------------------------------
@@ -1055,31 +1182,33 @@ step_verify_access_policy() {
 # ---------------------------------------------------------------------------
 # Step: API-key auth
 # ---------------------------------------------------------------------------
-step_verify_api_key_auth() {
-  [ "$SKIP_API_KEY" = true ] && { warn "Skipping API-key auth test (--skip-api-key)"; return; }
-  log "Fetching a personal API key for the test account (drives the web vault UI)"
-  # `bw` has no non-interactive command for this -- same constraint as
-  # register.js -- so it's scraped from the web vault's Settings > Security >
-  # Keys > "View API key" flow via get-api-key.js.
-  local api_key_json client_id client_secret
-  api_key_json="$(node "$E2E_DIR/get-api-key.js" "https://127.0.0.1:${TLS_PROXY_PORT}" "$TEST_EMAIL" "$TEST_PASSWORD")"
-  client_id="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientId"])')"
-  client_secret="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientSecret"])')"
-  [ -n "$client_id" ] && [ -n "$client_secret" ] || die "failed to obtain an API key for the test account"
-
-  log "Adding VAULTWARDEN_CLIENT_ID/CLIENT_SECRET to the credentials Secret"
+# Points the operator at an account: set_credentials <email> [<client id> <client secret>]
+set_credentials() {
+  local extra=()
+  [ $# -eq 1 ] || extra=(--from-literal=VAULTWARDEN_CLIENT_ID="$2" --from-literal=VAULTWARDEN_CLIENT_SECRET="$3")
   kubectl -n vwo create secret generic vaultwarden-operator-credentials \
     --from-literal=VAULTWARDEN_URL="http://vaultwarden.vw.svc.cluster.local" \
-    --from-literal=VAULTWARDEN_EMAIL="$TEST_EMAIL" \
+    --from-literal=VAULTWARDEN_EMAIL="$1" \
     --from-literal=VAULTWARDEN_PASSWORD="$TEST_PASSWORD" \
-    --from-literal=VAULTWARDEN_CLIENT_ID="$client_id" \
-    --from-literal=VAULTWARDEN_CLIENT_SECRET="$client_secret" \
+    "${extra[@]}" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-  # The chart already references both keys as optional, so a restart is enough.
-  log "Restarting operator to pick up the API key from the credentials Secret"
+  # The chart already references both API keys as optional, so a restart is enough.
+  log "Restarting operator to pick up the credentials Secret"
   kubectl -n vwo rollout restart deployment/vwo-vaultwarden-operator >/dev/null
   kubectl -n vwo rollout status deployment/vwo-vaultwarden-operator --timeout=120s >/dev/null
+}
+
+# Fetches an API key for the account and waits until the operator has logged in with it.
+switch_to_api_key() {
+  local api_key_json client_id client_secret
+  api_key_json="$(node "$E2E_DIR/get-api-key.js" "https://127.0.0.1:${TLS_PROXY_PORT}" "$1" "$TEST_PASSWORD")"
+  client_id="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientId"])')"
+  client_secret="$(echo "$api_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientSecret"])')"
+  [ -n "$client_id" ] && [ -n "$client_secret" ] || die "failed to obtain an API key for $1"
+
+  log "Adding VAULTWARDEN_CLIENT_ID/CLIENT_SECRET to the credentials Secret"
+  set_credentials "$1" "$client_id" "$client_secret"
 
   log "Waiting for the operator to authenticate over the API-key grant and become ready"
   local holder=""
@@ -1099,6 +1228,15 @@ step_verify_api_key_auth() {
   local restarts
   restarts="$(kubectl -n vwo get pod "$holder" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
   [ "$restarts" = "0" ] || die "operator pod restarted $restarts time(s) after switching to API-key auth (likely auth failure)"
+}
+
+step_verify_api_key_auth() {
+  [ "$SKIP_API_KEY" = true ] && { warn "Skipping API-key auth test (--skip-api-key)"; return; }
+  log "Fetching a personal API key for the test account (drives the web vault UI)"
+  # `bw` has no non-interactive command for this -- same constraint as
+  # register.js -- so it's scraped from the web vault's Settings > Security >
+  # Keys > "View API key" flow via get-api-key.js.
+  switch_to_api_key "$TEST_EMAIL"
 
   log "Confirming reconciliation still works over API-key auth"
   local value=""
@@ -1109,6 +1247,84 @@ step_verify_api_key_auth() {
   done
   [ -n "$value" ] || die "reconciliation did not produce a secret after switching to API-key auth"
   log "API-key auth OK: operator authenticated via VAULTWARDEN_CLIENT_ID/CLIENT_SECRET and reconciled"
+}
+
+# ---------------------------------------------------------------------------
+# Step: an account with V2 encryption
+# ---------------------------------------------------------------------------
+# The account gets items with the same names as the first one, so the existing CRs pick up
+# its values. The operator stays on it for the steps that follow.
+step_verify_v2_account() {
+  log "Creating an account with V2 encryption"
+  local url="https://127.0.0.1:${TLS_PROXY_PORT}"
+  node "$E2E_DIR/register.js" "$url" "$V2_EMAIL" "$TEST_NAME" "$TEST_PASSWORD"
+  node "$E2E_DIR/create-org.js" "$url" "$V2_EMAIL" "$TEST_PASSWORD" "$ORG_NAME"
+
+  # A separate CLI profile. The subshell keeps its session out of the other steps.
+  mkdir -p "$WORKDIR/bw-v2"
+  (
+    export BITWARDENCLI_APPDATA_DIR="$WORKDIR/bw-v2" NODE_TLS_REJECT_UNAUTHORIZED=0
+    unset BW_SESSION
+    bw config server "$url" >/dev/null
+    BW_SESSION="$(bw login "$V2_EMAIL" "$TEST_PASSWORD" --raw)"
+    export BW_SESSION
+    bw sync >/dev/null
+
+    local org_id coll_id item encoded
+    org_id="$(bw list organizations | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+    coll_id="$(bw list org-collections --organizationid "$org_id" \
+      | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')"
+    for item in \
+      '{"type":1,"name":"test-secret","notes":"v2-notes","login":{"username":"v2-user","password":"v2-password","uris":[]},"fields":[{"name":"TOKEN","value":"v2-token","type":1}]}' \
+      '{"type":1,"name":"scoped-secret","notes":null,"login":{"username":"v2-user","password":"v2-personal","uris":[]},"fields":[]}' \
+      "{\"type\":1,\"name\":\"scoped-secret\",\"organizationId\":\"$org_id\",\"collectionIds\":[\"$coll_id\"],\"notes\":null,\"login\":{\"username\":\"v2-org-user\",\"password\":\"v2-org\",\"uris\":[]},\"fields\":[]}"; do
+      encoded="$(bw encode <<<"$item")"
+      bw create item "$encoded" >/dev/null
+    done
+  )
+
+  # Make sure this tests what it says: otherwise a change in the web vault or in the
+  # server's defaults could silently turn this into another V1 account.
+  local private_key
+  kubectl -n vw cp "$(kubectl -n vw get pod -l app=vaultwarden -o jsonpath='{.items[0].metadata.name}')":/data "$WORKDIR/vw-data" >/dev/null
+  private_key="$(python3 - "$WORKDIR/vw-data/db.sqlite3" "$V2_EMAIL" <<'PYEOF'
+import sqlite3, sys
+print(sqlite3.connect(sys.argv[1]).execute("SELECT private_key FROM users WHERE email = ?", sys.argv[2:]).fetchone()[0])
+PYEOF
+)"
+  [[ "$private_key" == 7.* ]] || die "the new account does not use V2 encryption"
+
+  log "Logging in to the V2 account with its password"
+  set_credentials "$V2_EMAIL"
+  wait_secret_value test-secret password "v2-password"
+  wait_secret_value test-secret field_username "v2-user"
+  wait_secret_value test-secret-scoped inherited "v2-org"
+  wait_secret_value test-secret-scoped explicit "v2-org"
+
+  if [ "$SKIP_API_KEY" = true ]; then
+    warn "Skipping API-key login of the V2 account (--skip-api-key)"
+  else
+    switch_to_api_key "$V2_EMAIL"
+  fi
+  # A new CR, so its Secret can only come from the current login.
+  kubectl apply -n app-test -f - >/dev/null <<'EOF'
+apiVersion: secrets.vaultwarden.io/v1
+kind: VaultwardenSecret
+metadata:
+  name: v2-sources
+  namespace: app-test
+spec:
+  data:
+    - key: notes
+      secretName: test-secret
+      field: notes
+    - key: token
+      secretName: test-secret
+      customField: TOKEN
+EOF
+  wait_secret_value v2-sources notes "v2-notes"
+  wait_secret_value v2-sources token "v2-token"
+  log "V2 encryption OK (personal and organization items, notes and custom fields)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1172,6 +1388,7 @@ main() {
   step_cargo_checks
   step_cluster_and_image
   step_vaultwarden
+  step_upgrade_vaultwarden
   step_deploy_operator
   step_verify_happy_path
   step_verify_legacy_migration
@@ -1179,12 +1396,15 @@ main() {
   step_verify_vault_scoping
   step_verify_vault_scoping_negative
   step_verify_status_error_clears
+  step_verify_monitoring
+  step_verify_network_policy
   step_verify_refresh_on_miss
   step_verify_force_sync
   step_verify_sources_and_ownership
   step_verify_target
   step_verify_failover
   step_verify_api_key_auth
+  step_verify_v2_account
   step_verify_access_policy
   step_verify_rbac_gap
   log "All e2e checks passed."

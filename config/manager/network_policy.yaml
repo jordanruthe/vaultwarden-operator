@@ -1,6 +1,6 @@
 ---
 # Restrict operator pod network access:
-# - Ingress: only health probes on 8081
+# - Ingress: only health probes and metrics on 8081
 # - Egress: DNS (53), Vaultwarden HTTPS (443), Kubernetes API (6443)
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -97,13 +97,18 @@ Release:
       and a CEL rule on `v1alpha1` rejects new writes that use it
 - [x] Version bump to 1.0.0, CRD regenerated, Helm copy synced, `kubeVersion` raised to 1.25
 
-## 1.x: later
-
-- [ ] Prometheus metrics: failed syncs, last successful sync, vault cache age
-- [ ] Kubernetes Events for sync failures (RBAC already allows them)
+- [x] Prometheus metrics: failed syncs, last successful sync, vault cache age
+- [x] Kubernetes Events for sync failures
+- [x] Dependency audit in CI
+- [x] Log in to Vaultwarden 1.38, which requires a client version header
+- [x] Accounts with V2 encryption (default for new accounts since Vaultwarden 1.38): COSE keys,
+      encryption type 7 and blob-encrypted items, in `src/vault/cose.rs`
+- [x] Full `scripts/e2e-test.sh` run passes (without `--fast`)
 
 ## Future
 
+- [ ] V2 encryption: organization keys shared through the newer ML-KEM key pairs. The web
+      vault of Vaultwarden 1.38.0 still creates RSA key pairs.
 - [ ] Remove `v1alpha1` (no release chosen yet). Before that, run a storage migration so every
       CR is rewritten as `v1`, and trim the CRD's `status.storedVersions` to `["v1"]`.
       The startup alias migration in `src/migrate.rs` can go at the same time.

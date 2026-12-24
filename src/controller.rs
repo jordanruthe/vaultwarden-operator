@@ -10,9 +10,9 @@
 //! - Per-CR `spec.syncInterval` requeue
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -24,6 +24,7 @@ use kube::{
     api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions},
     runtime::{
         controller::Action,
+        events::{Event, EventType, Recorder},
         finalizer::{finalizer, Event as FinalizerEvent},
     },
     Client, Resource, ResourceExt,
@@ -40,6 +41,7 @@ use crate::{
         VaultwardenSecretStatus,
     },
     duration::parse_duration,
+    metrics::Metrics,
     policy::AccessPolicy,
     vault::{SecretRequest, SecretSource, VaultClient, VaultError},
 };
@@ -50,6 +52,10 @@ const MANAGED_BY_LABEL: &str = "vaultwarden-operator";
 /// Requeue delay for conditions expected to clear by themselves within seconds.
 const SHORT_REQUEUE: Duration = Duration::from_secs(5);
 const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Longest delay between retries after Kubernetes API errors (see `RetryBackoff`).
+const MAX_RETRY_DELAY: Duration = DEFAULT_SYNC_INTERVAL;
+/// Kubernetes rejects events with a longer note, in bytes.
+const MAX_EVENT_NOTE: usize = 1024;
 
 /// Annotation that requests an immediate, cache-bypassing sync of one CR:
 /// `kubectl annotate vws <name> secrets.vaultwarden.io/force-sync=1`.
@@ -78,6 +84,33 @@ pub struct Context {
     pub client: Client,
     pub vault: VaultClient,
     pub policy: AccessPolicy,
+    pub metrics: Arc<Metrics>,
+    pub retries: RetryBackoff,
+}
+
+/// Counts consecutive reconcile errors per (namespace, name), to retry quickly after a
+/// brief API error but back off from a lasting one.
+#[derive(Debug, Default)]
+pub struct RetryBackoff(Mutex<HashMap<(String, String), u32>>);
+
+impl RetryBackoff {
+    /// Record an error and return how long to wait: 5s, doubling up to `MAX_RETRY_DELAY`.
+    fn next_delay(&self, namespace: &str, name: &str) -> Duration {
+        let mut errors = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let count = errors
+            .entry((namespace.to_string(), name.to_string()))
+            .or_default();
+        let delay = SHORT_REQUEUE.saturating_mul(2u32.saturating_pow(*count));
+        *count = count.saturating_add(1);
+        delay.min(MAX_RETRY_DELAY)
+    }
+
+    fn reset(&self, namespace: &str, name: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(namespace.to_string(), name.to_string()));
+    }
 }
 
 /// Entry point called by the kube Controller.
@@ -88,10 +121,11 @@ pub async fn reconcile(
     let ns = vws.namespace().unwrap_or_else(|| "default".to_string());
     let api: Api<VaultwardenSecret> = Api::namespaced(ctx.client.clone(), &ns);
 
-    finalizer(&api, FINALIZER_NAME, vws.clone(), |event| async {
+    let action = finalizer(&api, FINALIZER_NAME, vws.clone(), |event| async {
         match event {
             FinalizerEvent::Apply(vws) => reconcile_apply(vws, ctx.clone()).await,
-            FinalizerEvent::Cleanup(_vws) => {
+            FinalizerEvent::Cleanup(vws) => {
+                ctx.metrics.remove(&ns, &vws.name_any());
                 // Owner reference on the managed Secret causes cascade deletion
                 // automatically; nothing to do here.
                 Ok(Action::await_change())
@@ -99,7 +133,9 @@ pub async fn reconcile(
         }
     })
     .await
-    .map_err(|e| ReconcileError::Finalizer(Box::new(e)))
+    .map_err(|e| ReconcileError::Finalizer(Box::new(e)))?;
+    ctx.retries.reset(&ns, &vws.name_any());
+    Ok(action)
 }
 
 /// Called when the CR exists and is not being deleted.
@@ -511,14 +547,57 @@ fn clear_force_sync_patch() -> serde_json::Value {
     json!({ "metadata": { "annotations": { FORCE_SYNC_ANNOTATION: null } } })
 }
 
-/// Handle controller errors — log and requeue after the default interval.
+/// Handle controller errors: log, count, and retry with a growing delay.
 pub fn error_policy(
     vws: Arc<VaultwardenSecret>,
     err: &ReconcileError,
-    _ctx: Arc<Context>,
+    ctx: Arc<Context>,
 ) -> Action {
-    error!(vws = %vws.name_any(), err = %err, "reconcile error");
-    Action::requeue(DEFAULT_SYNC_INTERVAL)
+    let ns = vws.namespace().unwrap_or_else(|| "default".to_string());
+    let name = vws.name_any();
+    let delay = ctx.retries.next_delay(&ns, &name);
+    error!(vws = %name, ns = %ns, err = %err, retry_in = ?delay, "reconcile error");
+    // While deleting, the metrics may be gone already; don't bring them back.
+    if vws.metadata.deletion_timestamp.is_none() {
+        ctx.metrics.sync_finished(&ns, &name, false);
+    }
+    Action::requeue(delay)
+}
+
+/// Publish a Kubernetes Event on the CR when a sync starts failing, fails for another
+/// reason, or recovers. Repeats of the same outcome are left out. `error` is `None` after
+/// a successful sync. Events are best effort: the status has the same information.
+async fn publish_sync_event(vws: &VaultwardenSecret, ctx: &Context, error: Option<&str>) {
+    let Some(event) = sync_event(vws.status.as_ref(), error) else {
+        return;
+    };
+    let recorder = Recorder::new(
+        ctx.client.clone(),
+        MANAGED_BY_LABEL.into(),
+        vws.object_ref(&()),
+    );
+    if let Err(e) = recorder.publish(event).await {
+        warn!(vws = %vws.name_any(), err = %e, "could not publish an Event");
+    }
+}
+
+/// The Event for a sync outcome, or `None` if `previous` already shows the same outcome.
+fn sync_event(previous: Option<&VaultwardenSecretStatus>, error: Option<&str>) -> Option<Event> {
+    let previous_error = previous.map_or("", |s| s.last_sync_error.as_str());
+    if previous_error == error.unwrap_or_default() {
+        return None;
+    }
+    let (type_, reason, note) = match error {
+        Some(msg) => (EventType::Warning, "SyncFailed", msg),
+        None => (EventType::Normal, "SyncRecovered", "Syncing works again"),
+    };
+    Some(Event {
+        type_,
+        reason: reason.to_string(),
+        note: Some(note[..note.floor_char_boundary(MAX_EVENT_NOTE)].to_string()),
+        action: "Sync".to_string(),
+        secondary: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -565,7 +644,10 @@ async fn set_ready_status(
         last_recreation: None, // left as is, see `recreate_secret`
     };
 
-    patch_status(ctx, &ns, &name, status).await
+    patch_status(ctx, &ns, &name, status).await?;
+    ctx.metrics.sync_finished(&ns, &name, true);
+    publish_sync_event(vws, ctx, None).await;
+    Ok(())
 }
 
 async fn set_failed_status(
@@ -616,7 +698,10 @@ async fn set_failed_status(
         last_recreation: None, // left as is, see `recreate_secret`
     };
 
-    patch_status(ctx, &ns, &name, status).await
+    patch_status(ctx, &ns, &name, status).await?;
+    ctx.metrics.sync_finished(&ns, &name, false);
+    publish_sync_event(vws, ctx, Some(msg)).await;
+    Ok(())
 }
 
 async fn patch_status(
@@ -787,6 +872,44 @@ mod tests {
     /// `build_requests` without an access policy.
     fn build_requests(spec: &VaultwardenSecretSpec) -> Result<Vec<SecretRequest>, String> {
         super::build_requests(spec, "ns", &AccessPolicy::default())
+    }
+
+    #[test]
+    fn test_retry_backoff() {
+        let retries = RetryBackoff::default();
+        let delays = || retries.next_delay("ns", "a").as_secs();
+        let seen: Vec<u64> = (0..8).map(|_| delays()).collect();
+        assert_eq!(seen, [5, 10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(retries.next_delay("ns", "b").as_secs(), 5);
+        for _ in 0..100 {
+            retries.next_delay("ns", "a"); // must not overflow
+        }
+        retries.reset("ns", "a");
+        assert_eq!(retries.next_delay("ns", "a").as_secs(), 5);
+    }
+
+    #[test]
+    fn test_sync_event_only_on_change() {
+        let failed = VaultwardenSecretStatus {
+            last_sync_error: "boom".to_string(),
+            ..Default::default()
+        };
+        let ok = VaultwardenSecretStatus::default();
+        let reason = |prev, err| sync_event(prev, err).map(|e| e.reason);
+
+        assert_eq!(reason(None, None), None);
+        assert_eq!(reason(Some(&ok), None), None);
+        assert_eq!(reason(Some(&failed), Some("boom")), None);
+        assert_eq!(reason(None, Some("boom")).unwrap(), "SyncFailed");
+        assert_eq!(reason(Some(&failed), Some("other")).unwrap(), "SyncFailed");
+        assert_eq!(reason(Some(&failed), None).unwrap(), "SyncRecovered");
+    }
+
+    #[test]
+    fn test_sync_event_note_is_truncated() {
+        let long = "é".repeat(MAX_EVENT_NOTE);
+        let note = sync_event(None, Some(&format!("x{long}"))).unwrap().note;
+        assert_eq!(note.unwrap().len(), MAX_EVENT_NOTE - 1);
     }
 
     #[test]
