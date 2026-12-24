@@ -64,6 +64,8 @@ spec:
                   name: {{ .Values.credentials.existingSecret }}
                   key: VAULTWARDEN_CLIENT_SECRET
                   optional: true
+            - name: HEALTH_PORT
+              value: {{ .Values.healthPort | quote }}
             - name: RUST_LOG
               value: {{ .Values.env.RUST_LOG | quote }}
             {{- with .Values.vault.cacheRefreshInterval }}

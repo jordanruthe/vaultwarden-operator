@@ -322,7 +322,10 @@ pub fn make_master_key(
             Ok(key)
         }
         KDF_ARGON2ID => {
-            let mem_kib = memory_mib.unwrap_or(64) * 1024; // MiB → KiB
+            let mem_kib = memory_mib
+                .unwrap_or(64)
+                .checked_mul(1024) // MiB → KiB
+                .ok_or_else(|| CryptoError::Kdf("argon2 memory is too large".into()))?;
             let par = parallelism.unwrap_or(4);
             use argon2::{Algorithm, Argon2, Params, Version};
             let params = Params::new(mem_kib, iterations, par, Some(32))

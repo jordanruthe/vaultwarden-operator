@@ -483,6 +483,8 @@ pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedIt
         None => String::new(),
     };
 
+    // An undecryptable password or custom field fails the whole item. Treated as empty, the
+    // default source would silently fall back to another value of the item.
     let mut username = String::new();
     let mut password = String::new();
     let mut uri = String::new();
@@ -492,7 +494,7 @@ pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedIt
             username = decrypt_str(u, key).unwrap_or_default();
         }
         if let Some(p) = &login.password {
-            password = decrypt_str(p, key).unwrap_or_default();
+            password = decrypt_str(p, key)?;
         }
         if let Some(u) = &login.uri {
             uri = decrypt_str(u, key).unwrap_or_default();
@@ -516,7 +518,8 @@ pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedIt
         let fvalue = field
             .value
             .as_deref()
-            .map(|v| decrypt_str(v, key).unwrap_or_default())
+            .map(|v| decrypt_str(v, key))
+            .transpose()?
             .unwrap_or_default();
         if !fname.is_empty() {
             fields.push(CustomField {
@@ -1309,6 +1312,25 @@ mod tests {
             .unwrap();
             assert_eq!(decrypt_cipher(&cipher, &key).unwrap().name, "plain");
         }
+    }
+
+    #[test]
+    fn test_undecryptable_password_is_not_replaced_by_the_notes() {
+        let (key, enc_key, mac_key) = make_key();
+        let good = |s: &[u8]| encrypt_type2(&enc_key, &mac_key, &[1; 16], s);
+        let bad = encrypt_type2(&enc_key, &[9; 32], &[1; 16], b"x");
+        let item = |password: &str, field: &str| -> SyncCipher {
+            serde_json::from_value(serde_json::json!({
+                "id": "1", "type": 1, "organizationId": null, "card": null,
+                "name": good(b"db"), "notes": good(b"just a note"),
+                "login": {"password": password},
+                "fields": [{"name": good(b"token"), "value": field, "type": 0}],
+            }))
+            .unwrap()
+        };
+        assert!(decrypt_cipher(&item(&good(b"p"), &good(b"t")), &key).is_ok());
+        assert!(decrypt_cipher(&item(&bad, &good(b"t")), &key).is_err());
+        assert!(decrypt_cipher(&item("", &bad), &key).is_err());
     }
 
     /// An account with V2 encryption as Bitwarden's own clients create it: registered in the

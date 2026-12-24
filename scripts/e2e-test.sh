@@ -464,6 +464,28 @@ spec:
       vaultwardenSecret: does-not-exist
       field: username
 EOF
+
+  # The Secret as 0.6.0 left it: same data, with an owner reference to v1alpha1.
+  local uid
+  uid="$(kubectl -n app-test get vaultwardensecret legacy-alias -o jsonpath='{.metadata.uid}')"
+  kubectl apply -n app-test -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: legacy-alias
+  namespace: app-test
+  ownerReferences:
+    - apiVersion: secrets.vaultwarden.io/v1alpha1
+      kind: VaultwardenSecret
+      name: legacy-alias
+      uid: $uid
+      controller: true
+      blockOwnerDeletion: true
+type: Opaque
+stringData:
+  alias_only: s3cr3t-value-123
+  both: myuser
+EOF
 }
 
 step_verify_legacy_migration() {
@@ -486,7 +508,17 @@ step_verify_legacy_migration() {
   leader="$(kubectl -n vwo get lease vaultwarden-operator-leader -o jsonpath='{.spec.holderIdentity}')"
   kubectl -n vwo logs "$leader" | grep -q "migrated VaultwardenSecret" \
     || die "leader $leader did not log the migration"
-  log "legacy migration OK"
+
+  # The operator only notices changes to Secrets that name v1 as their owner's version.
+  for _ in $(seq 1 30); do
+    data="$(kubectl -n app-test get secret legacy-alias -o jsonpath='{.metadata.ownerReferences[*].apiVersion}')"
+    [ "$data" = "secrets.vaultwarden.io/v1" ] && break
+    sleep 1
+  done
+  [ "$data" = "secrets.vaultwarden.io/v1" ] || die "owner reference was not updated to v1: $data"
+  kubectl -n app-test delete secret legacy-alias --wait=true >/dev/null
+  wait_secret_value legacy-alias alias_only "s3cr3t-value-123"
+  log "legacy migration OK (alias, and Secrets owned through v1alpha1)"
 }
 
 step_verify_v1alpha1_api() {

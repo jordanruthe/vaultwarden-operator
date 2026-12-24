@@ -24,7 +24,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::{FutureExt, StreamExt};
 use kube::{
-    api::Api,
+    api::{Api, ListParams},
     runtime::{controller::Controller, predicates, reflector, watcher, Predicate, WatchStreamExt},
     Client,
 };
@@ -105,7 +105,13 @@ async fn main() -> anyhow::Result<()> {
     // pass liveness/readiness probes while waiting for the lease.
     // ---------------------------------------------------------------------------
     let metrics = Arc::new(Metrics::default());
-    tokio::spawn(health::serve(metrics.clone()));
+    let health_port = match optional_env("HEALTH_PORT") {
+        Some(port) => port
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid HEALTH_PORT {port:?}: {e}"))?,
+        None => health::DEFAULT_PORT,
+    };
+    tokio::spawn(health::serve(health_port, metrics.clone()));
 
     // ---------------------------------------------------------------------------
     // Leader election
@@ -130,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
     // ---------------------------------------------------------------------------
     let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel::<()>();
     let lease_lock_renew = lease_lock.clone();
-    tokio::spawn(async move {
+    let renewal = tokio::spawn(async move {
         leader::keep_renewing(&lease_lock_renew, &leader_cfg).await;
         let _ = lease_lost_tx.send(());
     });
@@ -167,11 +173,11 @@ async fn main() -> anyhow::Result<()> {
         _ = shutdown.clone() => Ok(()),
     };
 
-    // Best-effort step-down, so that a successor can acquire the lease immediately. If
-    // leadership was lost, the renewal task already did this.
-    if let Err(e) = lease_lock.step_down().await {
-        warn!(err = %e, "step_down on exit failed (non-fatal)");
-    }
+    // Best-effort step-down, so that a successor can acquire the lease immediately. Renewal
+    // stops first, or it could extend the lease again.
+    renewal.abort();
+    let _ = renewal.await;
+    leader::step_down(&lease_lock).await;
 
     result
 }
@@ -251,6 +257,18 @@ async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<St
     .await?;
 
     info!("vault client ready");
+
+    // Without the v1 CRD the controller would wait forever while looking healthy. Exiting
+    // makes the problem visible, and the restart picks up a CRD applied in the meantime.
+    Api::<VaultwardenSecret>::all(kube_client.clone())
+        .list_metadata(&ListParams::default().limit(1))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "cannot list VaultwardenSecrets as secrets.vaultwarden.io/v1; is the CRD of \
+                 this operator version installed? {e}"
+            )
+        })?;
 
     // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
     // the controller reads them as v1, which requires `secretName`.

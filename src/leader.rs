@@ -8,9 +8,9 @@
 //! - [`acquire`] blocks until this instance wins the lease. While waiting it
 //!   handles SIGTERM gracefully so standby pods terminate cleanly on rollout.
 //! - [`keep_renewing`] renews the lease on a tight loop after acquisition.
-//!   When renewal fails (lease lost, API error, network partition past TTL) it
+//!   When the lease is lost, or can't be renewed before it expires, it
 //!   **returns** — the caller should stop the controller and exit the process.
-//! - `step_down()` is called before exit to release the lease immediately so a
+//! - [`step_down`] is called before exit to release the lease immediately so a
 //!   successor picks it up without waiting out the full TTL.
 //!
 //! # Configuration
@@ -28,6 +28,7 @@ use std::time::Duration;
 use gethostname::gethostname;
 use kube::Client;
 use kube_leader_election::{LeaseLock, LeaseLockParams};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Default name of the `coordination.k8s.io/v1` Lease object.
@@ -38,6 +39,16 @@ const LEASE_TTL: Duration = Duration::from_secs(15);
 
 /// How often the leader renews the lease. Should be well under `LEASE_TTL`.
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How soon to try again after a failed renewal.
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long after the last successful renewal the leader gives up. The rest of `LEASE_TTL`
+/// is for stopping before a successor starts.
+const RENEW_DEADLINE: Duration = Duration::from_secs(11);
+
+/// How long to wait before confirming a newly acquired lease.
+const SETTLE_TIME: Duration = Duration::from_secs(1);
 
 /// Configuration for the leader-election Lease.
 pub struct LeaderConfig {
@@ -109,8 +120,17 @@ pub async fn acquire(client: Client, cfg: &LeaderConfig) -> LeaseLock {
     loop {
         match lock.try_acquire_or_renew().await {
             Ok(result) if result.acquired_lease => {
-                info!(holder = %cfg.holder_id, "acquired leadership");
-                return lock;
+                // Taking over isn't atomic: two candidates can both be told they succeeded,
+                // but the Lease only names the last one. Check again once that has settled.
+                tokio::time::sleep(SETTLE_TIME).await;
+                match lock.try_acquire_or_renew().await {
+                    Ok(result) if result.acquired_lease => {
+                        info!(holder = %cfg.holder_id, "acquired leadership");
+                        return lock;
+                    }
+                    Ok(_) => debug!(holder = %cfg.holder_id, "another candidate won the lease"),
+                    Err(e) => warn!(err = %e, "error confirming the lease; will retry"),
+                }
             }
             Ok(_) => {
                 debug!(holder = %cfg.holder_id, "lease held by another; waiting");
@@ -134,58 +154,67 @@ pub async fn acquire(client: Client, cfg: &LeaderConfig) -> LeaseLock {
 
 /// Renew the already-acquired lease on a loop.
 ///
-/// This function returns when leadership is lost — either because:
-/// - `try_acquire_or_renew` reports `acquired_lease == false` (another pod took over), or
-/// - Renewal errors persist long enough that the lease TTL expires.
+/// Returns when leadership is lost: another pod took over, or no renewal succeeded for
+/// [`RENEW_DEADLINE`]. That is before the lease expires, so this instance stops before
+/// another one may start.
 ///
 /// The caller is expected to **stop the controller and exit the process** so
 /// that a fresh replica can re-contend cleanly (canonical active/passive model).
-///
-/// Calls `step_down()` before returning to release the lease immediately,
-/// letting a successor acquire it without waiting out the full TTL.
 pub async fn keep_renewing(lock: &LeaseLock, cfg: &LeaderConfig) {
-    let mut consecutive_errors: u32 = 0;
-    // How many consecutive errors before we give up. One TTL / renew_interval
-    // gives about three chances before the lease would naturally expire.
-    let error_threshold = (LEASE_TTL.as_secs() / RENEW_INTERVAL.as_secs()).max(2) as u32;
+    renew_until_lost(|| async {
+        lock.try_acquire_or_renew()
+            .await
+            .map(|result| result.acquired_lease)
+    })
+    .await;
+    warn!(holder = %cfg.holder_id, "leadership lost");
+}
 
+async fn renew_until_lost<F, E>(mut renew: impl FnMut() -> F)
+where
+    F: std::future::Future<Output = Result<bool, E>>,
+    E: std::fmt::Display,
+{
+    let mut last_renewed = Instant::now();
+    let mut wait = RENEW_INTERVAL;
     loop {
-        tokio::time::sleep(RENEW_INTERVAL).await;
+        tokio::time::sleep(wait).await;
+        let deadline = last_renewed + RENEW_DEADLINE;
+        if Instant::now() >= deadline {
+            warn!("could not renew the lease in time");
+            return;
+        }
 
-        match lock.try_acquire_or_renew().await {
-            Ok(result) if result.acquired_lease => {
-                consecutive_errors = 0;
-                debug!(holder = %cfg.holder_id, "leadership renewed");
+        // Measured from before the request, as the server may set the time any moment after.
+        let started = Instant::now();
+        match tokio::time::timeout_at(deadline, renew()).await {
+            Ok(Ok(true)) => {
+                last_renewed = started;
+                wait = RENEW_INTERVAL;
+                debug!("leadership renewed");
             }
-            Ok(_) => {
-                warn!(holder = %cfg.holder_id, "leadership lost: another holder acquired the lease");
-                break;
+            Ok(Ok(false)) => {
+                warn!("another holder acquired the lease");
+                return;
             }
-            Err(e) => {
-                consecutive_errors += 1;
-                warn!(
-                    err = %e,
-                    consecutive_errors,
-                    error_threshold,
-                    "lease renewal error",
-                );
-                if consecutive_errors >= error_threshold {
-                    warn!(
-                        holder = %cfg.holder_id,
-                        "giving up leadership after too many renewal failures",
-                    );
-                    break;
-                }
+            Ok(Err(e)) => {
+                warn!(err = %e, "lease renewal error");
+                wait = RETRY_INTERVAL;
+            }
+            Err(_) => {
+                warn!("could not renew the lease in time");
+                return;
             }
         }
     }
+}
 
-    // Best-effort step-down: set TTL to 1s and clear holder so a successor
-    // acquires the lease immediately instead of waiting out the full TTL.
-    if let Err(e) = lock.step_down().await {
-        warn!(err = %e, "step_down failed (non-fatal); successor will wait for TTL");
-    } else {
-        info!(holder = %cfg.holder_id, "stepped down from leadership");
+/// Release the lease, so that a successor doesn't have to wait until it expires.
+pub async fn step_down(lock: &LeaseLock) {
+    match tokio::time::timeout(RENEW_INTERVAL, lock.step_down()).await {
+        Ok(Ok(())) => info!("stepped down from leadership"),
+        Ok(Err(e)) => warn!(err = %e, "step_down failed (non-fatal)"),
+        Err(_) => warn!("step_down timed out (non-fatal)"),
     }
 }
 
@@ -203,4 +232,51 @@ async fn sigterm() {
     }
     // Fallback: ctrl-c (also fires on SIGINT in non-unix builds).
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_before_the_lease_expires() {
+        // The last successful renewal starts after 5s. After that, requests hang.
+        let start = Instant::now();
+        let mut calls = 0;
+        renew_until_lost(|| {
+            calls += 1;
+            let ok = calls == 1;
+            async move {
+                if !ok {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, String>(true)
+            }
+        })
+        .await;
+        assert_eq!(start.elapsed(), RENEW_INTERVAL + RENEW_DEADLINE);
+        assert!(RENEW_DEADLINE < LEASE_TTL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn survives_errors_until_the_deadline() {
+        let start = Instant::now();
+        let mut calls = 0;
+        renew_until_lost(|| {
+            calls += 1;
+            let result = match calls {
+                2 | 3 => Err("unavailable"),
+                5 => Ok(false),
+                _ => Ok(true),
+            };
+            async move { result }
+        })
+        .await;
+        assert_eq!(calls, 5);
+
+        let failing_since = Instant::now();
+        renew_until_lost(|| async { Err::<bool, _>("unavailable") }).await;
+        assert!(failing_since.elapsed() <= RENEW_DEADLINE + RETRY_INTERVAL);
+        assert!(start.elapsed() > RENEW_DEADLINE);
+    }
 }

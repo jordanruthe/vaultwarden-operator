@@ -4,7 +4,7 @@
 //! - `GET /readyz`  → 200 OK (readiness)
 //! - `GET /metrics` → Prometheus metrics (see `metrics.rs`)
 //!
-//! Listens on `:8081`. No vault data is ever exposed.
+//! Listens on `HEALTH_PORT` (default 8081). No vault data is ever exposed.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -16,11 +16,16 @@ use crate::metrics::Metrics;
 /// How long a client may take to send its request and read the response.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Start the health probe server on `0.0.0.0:8081`.
+/// How much of a request is read. Anyone who can reach the port can send one.
+const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+
+pub const DEFAULT_PORT: u16 = 8081;
+
+/// Start the health probe server on all interfaces.
 ///
 /// Runs until the process exits or the task is cancelled.
-pub async fn serve(metrics: Arc<Metrics>) {
-    let addr: SocketAddr = "0.0.0.0:8081".parse().unwrap();
+pub async fn serve(port: u16, metrics: Arc<Metrics>) {
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await.expect("bind health server");
     info!(%addr, "health server listening");
 
@@ -38,16 +43,18 @@ pub async fn serve(metrics: Arc<Metrics>) {
             }
             Err(e) => {
                 tracing::warn!(err = %e, "health server accept error");
+                // Such as too many open files; don't spin until it clears up.
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
 }
 
 async fn handle_connection(stream: &mut tokio::net::TcpStream, metrics: &Metrics) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let (reader, mut writer) = stream.split();
-    let mut buf_reader = BufReader::new(reader);
+    let mut buf_reader = BufReader::new(reader.take(MAX_REQUEST_BYTES));
     let mut request_line = String::new();
 
     if buf_reader.read_line(&mut request_line).await.is_err() {
@@ -71,7 +78,8 @@ async fn handle_connection(stream: &mut tokio::net::TcpStream, metrics: &Metrics
         _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
     };
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n\
+         Connection: close\r\n\r\n{body}",
         body.len()
     );
 

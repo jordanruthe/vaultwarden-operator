@@ -28,6 +28,14 @@ use sync::{
     decrypt_vault, extract_value, fetch_sync, lookup_item, LookupError, SyncError, SyncResponse,
 };
 
+/// Shortest pause between background token refreshes.
+const MIN_TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Pause after a failed background token refresh. It doubles up to the maximum, so that a
+/// revoked password doesn't look like an attack to Vaultwarden or a proxy in front of it.
+const MIN_AUTH_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_AUTH_BACKOFF: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Error)]
 pub enum VaultError {
     #[error("auth error: {0}")]
@@ -83,6 +91,8 @@ pub struct VaultClient {
     /// Serializes on-demand refreshes triggered by cache misses, so a batch of
     /// reconciles failing at once collapses into a single re-sync.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes renewing the access token when it is about to expire.
+    token_lock: Arc<tokio::sync::Mutex<()>>,
     /// Minimum time between on-demand refreshes (see `refresh_lock`). The
     /// background timer in `start_vault_cache_refresh` is unaffected by this.
     min_refresh_interval: Duration,
@@ -143,6 +153,7 @@ impl VaultClient {
             client_secret,
             device_id,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            token_lock: Arc::new(tokio::sync::Mutex::new(())),
             min_refresh_interval,
             metrics,
         };
@@ -311,8 +322,10 @@ impl VaultClient {
     /// Spawn a background task that keeps the access token fresh.
     ///
     /// Wakes up ~60 seconds before the token expires and refreshes it.
-    /// On failure, backs off 30 s then retries. Runs until `ctx` is cancelled.
+    /// On failure, backs off 30 s and up to 5 minutes, then retries. Runs until `ctx` is
+    /// cancelled.
     pub async fn start_token_refresh(self, mut ctx: tokio::sync::watch::Receiver<bool>) {
+        let mut backoff = MIN_AUTH_BACKOFF;
         loop {
             let sleep_dur = {
                 let session = self.inner.read().await;
@@ -320,7 +333,10 @@ impl VaultClient {
                     .token_expires_at
                     .checked_sub(Duration::from_secs(60))
                     .unwrap_or_else(Instant::now);
-                refresh_at.saturating_duration_since(Instant::now())
+                // With a very short token lifetime this would be 0 every time.
+                refresh_at
+                    .saturating_duration_since(Instant::now())
+                    .max(MIN_TOKEN_REFRESH_INTERVAL)
             };
             debug!(sleep_secs = sleep_dur.as_secs(), "token refresh sleeping");
 
@@ -333,12 +349,14 @@ impl VaultClient {
             }
 
             if let Err(e) = self.ensure_valid_token().await {
-                warn!(err = %e, "background token refresh failed; backing off 30s");
+                warn!(err = %e, ?backoff, "background token refresh failed; backing off");
                 tokio::select! {
-                    _ = time::sleep(Duration::from_secs(30)) => {}
+                    _ = time::sleep(backoff) => {}
                     _ = ctx.changed() => { return; }
                 }
+                backoff = (backoff * 2).min(MAX_AUTH_BACKOFF);
             } else {
+                backoff = MIN_AUTH_BACKOFF;
                 debug!("background token refresh succeeded");
             }
         }
@@ -356,6 +374,7 @@ impl VaultClient {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    let _guard = self.refresh_lock.lock().await;
                     if let Err(e) = self.refresh_vault_cache().await {
                         warn!(err = %e, "background vault sync failed");
                     } else {
@@ -375,6 +394,8 @@ impl VaultClient {
     // -----------------------------------------------------------------------
 
     async fn ensure_valid_token(&self) -> Result<(), VaultError> {
+        // Whoever comes second finds the new token instead of logging in as well.
+        let _guard = self.token_lock.lock().await;
         let expires_at = self.inner.read().await.token_expires_at;
         if Instant::now() + Duration::from_secs(60) >= expires_at {
             debug!("token expiring soon; refreshing");

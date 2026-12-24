@@ -466,11 +466,15 @@ fn plan_secret(
     }
 
     let mut desired = existing.clone();
-    if !existing
-        .owner_references()
-        .iter()
-        .any(|o| o.uid == owner.uid)
+    if let Some(ours) = desired
+        .owner_references_mut()
+        .iter_mut()
+        .find(|o| o.uid == owner.uid)
     {
+        // Secrets written before 1.0 name the v1alpha1 API here. The controller's watch on
+        // owned Secrets only follows references to the current version.
+        ours.api_version = owner.api_version.clone();
+    } else {
         let controller = existing
             .owner_references()
             .iter()
@@ -1080,6 +1084,41 @@ mod tests {
             controller: Some(true),
             block_owner_deletion: Some(true),
         }
+    }
+
+    #[test]
+    fn test_plan_secret_updates_the_api_version_of_our_owner_reference() {
+        let mut old = me();
+        old.api_version = "secrets.vaultwarden.io/v1alpha1".into();
+        let mut other = owner("Other", "x", "uid-2");
+        other.api_version = "example.com/v1alpha1".into();
+        other.controller = None;
+        let data = BTreeMap::from([("a".to_string(), ByteString(b"1".to_vec()))]);
+        let mut existing = Secret {
+            data: Some(data.clone()),
+            type_: Some("Opaque".into()),
+            ..Default::default()
+        };
+        existing.metadata.name = Some("app".into());
+        existing.metadata.owner_references = Some(vec![other.clone(), old]);
+
+        let plan = |existing| {
+            super::plan_secret(
+                Some(existing),
+                "app",
+                "ns",
+                &me(),
+                data.clone(),
+                &SecretTarget::default(),
+                false,
+            )
+        };
+        let Ok(SecretPlan::Replace(updated)) = plan(existing) else {
+            panic!("expected the Secret to be replaced");
+        };
+        assert_eq!(updated.owner_references(), [other, me()]);
+        assert_eq!(updated.data.as_ref(), Some(&data));
+        assert!(matches!(plan(updated), Ok(SecretPlan::Unchanged)));
     }
 
     fn me() -> OwnerReference {
