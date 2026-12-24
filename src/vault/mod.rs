@@ -7,6 +7,7 @@
 //! - `start_vault_cache_refresh` — periodically re-syncs the whole vault.
 
 pub mod auth;
+pub mod cose;
 pub mod crypto;
 pub mod sync;
 
@@ -20,9 +21,11 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use auth::{authenticate, refresh_token, AuthError};
-use crypto::SymmetricKey;
+use crypto::VaultKey;
 pub use sync::SecretSource;
-use sync::{decrypt_vault, extract_value, fetch_sync, lookup_item, LookupError, SyncError};
+use sync::{
+    decrypt_vault, extract_value, fetch_sync, lookup_item, LookupError, SyncError, SyncResponse,
+};
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -52,7 +55,10 @@ struct Session {
     refresh_token: String,
     /// Absolute instant when the access token expires.
     token_expires_at: Instant,
-    sym_key: SymmetricKey,
+    sym_key: VaultKey,
+    /// The account's encrypted user key as of the first sync after logging in. When a later
+    /// sync returns a different one, `sym_key` is outdated.
+    profile_key: Option<String>,
     /// The decrypted vault cache. `None` until the first successful sync.
     vault: Option<sync::VaultCache>,
     /// When the vault cache was last successfully refreshed (by either the
@@ -122,6 +128,7 @@ impl VaultClient {
                 refresh_token: refresh_tok,
                 token_expires_at,
                 sym_key,
+                profile_key: None,
                 vault: None,
                 last_refresh_at: Instant::now(),
             })),
@@ -231,21 +238,21 @@ impl VaultClient {
     pub async fn refresh_vault_cache(&self) -> Result<(), VaultError> {
         self.ensure_valid_token().await?;
 
-        let access_token = self.inner.read().await.access_token.clone();
-        let sym_key = self.inner.read().await.sym_key.clone();
+        let mut sync_resp = self.sync_or_reauth().await?;
+        if self.user_key_changed(&sync_resp).await {
+            // Vaultwarden keeps sessions when an account is upgraded to V2 encryption, so
+            // the token still works although everything is now encrypted with a new key.
+            info!("the account's encryption key changed; logging in again");
+            self.re_authenticate().await?;
+            sync_resp = self.sync_or_reauth().await?;
+        }
 
-        let sync_resp = match fetch_sync(&self.http, &self.base_url, &access_token).await {
-            Ok(r) => r,
-            Err(SyncError::Unauthorized) => {
-                // Try refresh-then-retry once.
-                warn!("401 during sync; refreshing token");
-                self.do_refresh_or_reauth().await?;
-                let access_token = self.inner.read().await.access_token.clone();
-                fetch_sync(&self.http, &self.base_url, &access_token).await?
-            }
-            Err(e) => return Err(e.into()),
+        // Read only now, as syncing may have logged in again.
+        let sym_key = {
+            let mut session = self.inner.write().await;
+            session.profile_key = Some(sync_resp.profile.key.clone());
+            session.sym_key.clone()
         };
-
         let (cache, skips) = decrypt_vault(&sync_resp, &sym_key);
         let new_count = cache.items.len();
 
@@ -263,6 +270,29 @@ impl VaultClient {
         session.last_refresh_at = Instant::now();
         debug!(count = new_count, "vault cache refreshed");
         Ok(())
+    }
+
+    /// Whether the user key was replaced since we logged in.
+    async fn user_key_changed(&self, sync: &SyncResponse) -> bool {
+        let session = self.inner.read().await;
+        session
+            .profile_key
+            .as_ref()
+            .is_some_and(|key| *key != sync.profile.key)
+    }
+
+    /// Fetch the vault, renewing the session once if the server rejects the token.
+    async fn sync_or_reauth(&self) -> Result<SyncResponse, VaultError> {
+        let access_token = self.inner.read().await.access_token.clone();
+        match fetch_sync(&self.http, &self.base_url, &access_token).await {
+            Err(SyncError::Unauthorized) => {
+                warn!("401 during sync; refreshing token");
+                self.do_refresh_or_reauth().await?;
+                let access_token = self.inner.read().await.access_token.clone();
+                Ok(fetch_sync(&self.http, &self.base_url, &access_token).await?)
+            }
+            other => Ok(other?),
+        }
     }
 
     /// Spawn a background task that keeps the access token fresh.
@@ -378,6 +408,7 @@ impl VaultClient {
         session.refresh_token = refresh_tok;
         session.token_expires_at = Instant::now() + Duration::from_secs(expires_in);
         session.sym_key = sym_key;
+        session.profile_key = None;
         info!("re-authentication successful");
         Ok(())
     }
@@ -442,4 +473,124 @@ pub async fn initialize_vault_client(
     }
 
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cose::testing;
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A Vaultwarden with one item, whose account can be upgraded to V2 encryption.
+    #[derive(Default)]
+    struct FakeServer {
+        upgraded: AtomicBool,
+        logins: AtomicUsize,
+    }
+
+    impl FakeServer {
+        fn respond(&self, path: &str) -> serde_json::Value {
+            let (alg, content_type) = if self.upgraded.load(Ordering::SeqCst) {
+                (testing::XAES, "new")
+            } else {
+                (testing::CBC_HMAC, "old")
+            };
+            let user_key = testing::key(alg, 1);
+            let master_key =
+                crypto::make_master_key("pw", "u@example.com", crypto::KDF_PBKDF2, 1, None, None)
+                    .unwrap();
+            let wrapped_key = testing::cipher_string(&testing::encrypt(
+                testing::header(testing::CBC_HMAC, 0, testing::LEGACY_KEY),
+                &crypto::stretch_key(&master_key).unwrap().into(),
+                &testing::pad(&testing::key_bytes(alg, 1), 120),
+            ));
+            let text = |s: &str| {
+                testing::cipher_string(&testing::encrypt(
+                    testing::header(alg, 1, testing::TEXT),
+                    &user_key,
+                    &testing::pad(s.as_bytes(), 32),
+                ))
+            };
+            match path {
+                "/identity/accounts/prelogin" => serde_json::json!({"kdf": 0, "kdfIterations": 1}),
+                "/identity/connect/token" => {
+                    self.logins.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({"access_token": "t", "refresh_token": "r",
+                                       "expires_in": 7200, "Key": wrapped_key})
+                }
+                "/api/sync" => serde_json::json!({
+                    "profile": {"id": "u", "email": "u@example.com", "key": wrapped_key,
+                                "privateKey": null, "organizations": []},
+                    "ciphers": [{"id": "1", "type": 1, "organizationId": null, "notes": null,
+                                 "card": null, "name": text("item"),
+                                 "login": {"password": text(content_type)}}],
+                }),
+                other => panic!("unexpected request: {other}"),
+            }
+        }
+
+        async fn serve(self: Arc<Self>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    // Requests are small, but the headers and body can arrive separately.
+                    let mut request = Vec::new();
+                    loop {
+                        stream.read_buf(&mut request).await.unwrap();
+                        let text = String::from_utf8_lossy(&request).to_lowercase();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .map_or(0, |l| l.trim().parse().unwrap());
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let path = request.split(' ').nth(1).unwrap();
+                    let body = self.respond(path).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            url
+        }
+    }
+
+    /// Upgrading an account to V2 encryption keeps its sessions, so the operator has to
+    /// notice the new user key by itself.
+    #[tokio::test]
+    async fn logs_in_again_when_the_user_key_changes() {
+        let server = Arc::new(FakeServer::default());
+        let url = server.clone().serve().await;
+        let client = VaultClient::new(url, "u@example.com", "pw", None, None, Duration::ZERO)
+            .await
+            .unwrap();
+        let request = [SecretRequest {
+            name: "item".into(),
+            vault: None,
+            source: SecretSource::Default,
+        }];
+        assert_eq!(client.fetch_secrets(&request).await.unwrap(), ["old"]);
+
+        client.refresh_vault_cache().await.unwrap();
+        assert_eq!(server.logins.load(Ordering::SeqCst), 1);
+
+        server.upgraded.store(true, Ordering::SeqCst);
+        client.refresh_vault_cache().await.unwrap();
+        assert_eq!(client.fetch_secrets(&request).await.unwrap(), ["new"]);
+        assert_eq!(server.logins.load(Ordering::SeqCst), 2);
+
+        client.refresh_vault_cache().await.unwrap();
+        assert_eq!(server.logins.load(Ordering::SeqCst), 2);
+    }
 }

@@ -4,6 +4,9 @@ A Kubernetes operator that syncs secrets from a [Vaultwarden](https://github.com
 
 Written in Rust using [kube-rs](https://github.com/kube-rs/kube).
 
+> **Vaultwarden 1.38 and newer** needs operator version 0.6.0 or newer; older versions can't log in.
+> Accounts with "V2 encryption", the default for accounts created since Vaultwarden 1.38, are supported.
+
 ## How it works
 
 1. The operator authenticates with Vaultwarden once at startup using a single user account (standard Bitwarden auth — **not** the admin token).

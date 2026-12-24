@@ -14,9 +14,9 @@ use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use super::cose::{decrypt_blob, is_blob, BlobTypeData};
 use super::crypto::{
-    decrypt_cipher_key, decrypt_org_key, decrypt_private_key, decrypt_str, CryptoError,
-    SymmetricKey,
+    decrypt_cipher_key, decrypt_org_key, decrypt_private_key, decrypt_str, CryptoError, VaultKey,
 };
 use crate::crd::SecretField;
 
@@ -111,12 +111,18 @@ pub struct SyncCipher {
     pub cipher_type: u8,
     #[serde(rename = "organizationId")]
     pub organization_id: Option<String>,
-    pub name: String,
+    /// `None` for blob-encrypted items, whose name is in `data`.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Per-item cipher key (Bitwarden clients >= 2024.2). When present, the item's
     /// fields are encrypted with this key, which is itself encrypted with the
     /// user or organization key.
     #[serde(default)]
     pub key: Option<String>,
+    /// For blob-encrypted items ("V2 encryption") a JSON string with the whole item, while
+    /// the fields below are null. For others anything the server likes, such as an object.
+    #[serde(default)]
+    pub data: serde_json::Value,
     pub notes: Option<String>,
     pub login: Option<SyncLogin>,
     pub card: Option<SyncCard>,
@@ -333,9 +339,9 @@ pub fn index_orgs(orgs: &[SyncOrganization]) -> HashMap<String, Vec<String>> {
 ///
 /// Returns the cache alongside counts of ciphers that were silently dropped, so
 /// callers can log a summary instead of leaving misses undiagnosable.
-pub fn decrypt_vault(sync: &SyncResponse, sym_key: &SymmetricKey) -> (VaultCache, DecryptSkips) {
+pub fn decrypt_vault(sync: &SyncResponse, sym_key: &VaultKey) -> (VaultCache, DecryptSkips) {
     // Decrypt org keys if we have a private key.
-    let mut org_keys: HashMap<String, SymmetricKey> = HashMap::new();
+    let mut org_keys: HashMap<String, VaultKey> = HashMap::new();
     if !sync.profile.organizations.is_empty() && !sync.profile.private_key.is_empty() {
         match decrypt_private_key(&sync.profile.private_key, sym_key) {
             Ok(private_key) => {
@@ -406,11 +412,52 @@ pub fn decrypt_vault(sync: &SyncResponse, sym_key: &SymmetricKey) -> (VaultCache
     (cache, skips)
 }
 
-/// Decrypt a single cipher into a `DecryptedItem`.
-pub fn decrypt_cipher(
+/// Decrypt an item that is one encrypted document instead of separate encrypted fields.
+fn decrypt_blob_cipher(
     cipher: &SyncCipher,
-    key: &SymmetricKey,
+    data: &str,
+    key: &VaultKey,
 ) -> Result<DecryptedItem, CryptoError> {
+    let blob = decrypt_blob(data, key)?;
+    let (username, password, uri) = match blob.type_data {
+        BlobTypeData::Login(login) => (
+            login.username.unwrap_or_default(),
+            login.password.unwrap_or_default(),
+            login
+                .uris
+                .into_iter()
+                .next()
+                .and_then(|u| u.uri)
+                .unwrap_or_default(),
+        ),
+        BlobTypeData::Other => Default::default(),
+    };
+    let fields = blob
+        .fields
+        .into_iter()
+        .map(|f| CustomField {
+            name: f.name.unwrap_or_default(),
+            value: f.value.unwrap_or_default(),
+            field_type: f.field_type,
+        })
+        .filter(|f| !f.name.is_empty())
+        .collect();
+
+    Ok(DecryptedItem {
+        id: cipher.id.clone(),
+        cipher_type: cipher.cipher_type,
+        organization_id: cipher.organization_id.clone().filter(|id| !id.is_empty()),
+        name: blob.name,
+        username,
+        password,
+        notes: blob.notes.unwrap_or_default(),
+        uri,
+        fields,
+    })
+}
+
+/// Decrypt a single cipher into a `DecryptedItem`.
+pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedItem, CryptoError> {
     // Items with a per-item key: unwrap it with the user/org key, then use it for
     // every field of this cipher.
     let item_key;
@@ -422,7 +469,15 @@ pub fn decrypt_cipher(
         None => key,
     };
 
-    let name = decrypt_str(&cipher.name, key)?;
+    if let Some(data) = cipher.data.as_str().filter(|d| is_blob(d)) {
+        return decrypt_blob_cipher(cipher, data, key);
+    }
+
+    let name = cipher
+        .name
+        .as_deref()
+        .ok_or_else(|| CryptoError::Blob("item has neither a name nor encrypted data".into()))?;
+    let name = decrypt_str(name, key)?;
     let notes = match &cipher.notes {
         Some(n) => decrypt_str(n, key).unwrap_or_default(),
         None => String::new(),
@@ -677,24 +732,24 @@ mod tests {
         )
     }
 
-    fn make_key() -> (SymmetricKey, [u8; 32], [u8; 32]) {
+    fn make_key() -> (VaultKey, [u8; 32], [u8; 32]) {
         let enc_key: [u8; 32] = std::array::from_fn(|i| i as u8);
         let mac_key: [u8; 32] = std::array::from_fn(|i| (i + 32) as u8);
         let sym = SymmetricKey {
             enc_key: enc_key.to_vec(),
             mac_key: mac_key.to_vec(),
         };
-        (sym, enc_key, mac_key)
+        (sym.into(), enc_key, mac_key)
     }
 
-    fn make_org_key() -> (SymmetricKey, [u8; 32], [u8; 32]) {
+    fn make_org_key() -> (VaultKey, [u8; 32], [u8; 32]) {
         let enc_key: [u8; 32] = std::array::from_fn(|i| (i + 100) as u8);
         let mac_key: [u8; 32] = std::array::from_fn(|i| (i + 132) as u8);
         let sym = SymmetricKey {
             enc_key: enc_key.to_vec(),
             mac_key: mac_key.to_vec(),
         };
-        (sym, enc_key, mac_key)
+        (sym.into(), enc_key, mac_key)
     }
 
     #[test]
@@ -710,8 +765,9 @@ mod tests {
             id: "cipher-1".to_string(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: Some(org_id),
-            name: enc_name,
+            name: Some(enc_name),
             key: None,
+            data: serde_json::Value::Null,
             notes: None,
             login: None,
             card: None,
@@ -740,13 +796,19 @@ mod tests {
             id: "cipher-itemkey".to_string(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: None,
-            name: encrypt_type2(&item_enc, &item_mac, &[3u8; 16], b"ITEM_KEYED"),
+            name: Some(encrypt_type2(
+                &item_enc,
+                &item_mac,
+                &[3u8; 16],
+                b"ITEM_KEYED",
+            )),
             key: Some(encrypt_type2(
                 &user_enc,
                 &user_mac,
                 &[4u8; 16],
                 &raw_item_key,
             )),
+            data: serde_json::Value::Null,
             notes: Some(encrypt_type2(&item_enc, &item_mac, &[5u8; 16], b"note")),
             login: None,
             card: None,
@@ -775,8 +837,9 @@ mod tests {
             id: "empty-org-1".to_string(),
             cipher_type: CIPHER_TYPE_SECURE_NOTE,
             organization_id: Some(String::new()),
-            name: encrypt_type2(&enc_key, &mac_key, &iv, b"X"),
+            name: Some(encrypt_type2(&enc_key, &mac_key, &iv, b"X")),
             key: None,
+            data: serde_json::Value::Null,
             notes: None,
             login: None,
             card: None,
@@ -799,8 +862,9 @@ mod tests {
             id: "personal-1".to_string(),
             cipher_type: CIPHER_TYPE_SECURE_NOTE,
             organization_id: None,
-            name: enc_name,
+            name: Some(enc_name),
             key: None,
+            data: serde_json::Value::Null,
             notes: None,
             login: None,
             card: None,
@@ -1008,8 +1072,9 @@ mod tests {
             id: "cipher-orphan".to_string(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: Some(org_id.clone()),
-            name: enc_name,
+            name: Some(enc_name),
             key: None,
+            data: serde_json::Value::Null,
             notes: None,
             login: None,
             card: None,
@@ -1044,8 +1109,9 @@ mod tests {
             id: id.into(),
             cipher_type: CIPHER_TYPE_LOGIN,
             organization_id: None,
-            name: encrypt_type2(&enc_key, &mac_key, &[1u8; 16], b"rotated"),
+            name: Some(encrypt_type2(&enc_key, &mac_key, &[1u8; 16], b"rotated")),
             key: None,
+            data: serde_json::Value::Null,
             notes: None,
             login: None,
             card: None,
@@ -1187,5 +1253,107 @@ mod tests {
         let linked = get("linked").unwrap_err();
         assert!(matches!(linked, LookupError::CustomFieldLinked { .. }));
         assert!(!linked.is_stale_miss());
+    }
+
+    #[test]
+    fn test_decrypt_blob_cipher() {
+        use crate::vault::cose::testing;
+        // As the web vault creates them: the user key is XAES-256-GCM, the item key is a
+        // 64-byte key encrypted with it, and the item is encrypted with a third key.
+        let user_key = testing::key(testing::XAES, 1);
+        let item_key: VaultKey = SymmetricKey::from_bytes(&[7; 64]).unwrap().into();
+        let data = testing::blob(
+            &item_key,
+            testing::header(testing::CBC_HMAC, 7, testing::LEGACY_KEY),
+            testing::envelope_header(),
+            &serde_json::json!({"version": "1", "content": {
+                "name": "db", "notes": "n",
+                "typeData": {"type": "login", "username": "u", "password": "p",
+                             "uris": [{"uri": "https://a"}, {"uri": "https://b"}]},
+                "fields": [{"name": "Token", "value": "t", "type": 1},
+                           {"name": null, "value": "unnamed", "type": 0}],
+            }}),
+        );
+        let cipher: SyncCipher = serde_json::from_value(serde_json::json!({
+            "id": "1", "type": 1, "organizationId": null, "name": null, "notes": null,
+            "login": null, "card": null, "fields": null, "data": data,
+            "key": testing::cipher_string(&testing::encrypt(
+                testing::header(testing::XAES, 1, testing::LEGACY_KEY), &user_key, &[7; 64])),
+        }))
+        .unwrap();
+
+        let item = decrypt_cipher(&cipher, &user_key).unwrap();
+        assert_eq!(item.name, "db");
+        assert_eq!(item.username, "u");
+        assert_eq!(item.password, "p");
+        assert_eq!(item.notes, "n");
+        assert_eq!(item.uri, "https://a");
+        assert_eq!(item.fields.len(), 1);
+        assert_eq!(item.fields[0].name, "Token");
+        assert_eq!(item.fields[0].value, "t");
+    }
+
+    /// Before 1.38, `data` repeated the item's encrypted fields, as an object.
+    #[test]
+    fn test_decrypt_cipher_ignores_other_data() {
+        let (key, enc_key, mac_key) = make_key();
+        for data in [
+            serde_json::json!({"name": "2.a|b|c", "username": null}),
+            serde_json::json!("{\"username\":null}"),
+        ] {
+            let cipher: SyncCipher = serde_json::from_value(serde_json::json!({
+                "id": "1", "type": 1, "organizationId": null, "notes": null,
+                "login": null, "card": null, "data": data,
+                "name": encrypt_type2(&enc_key, &mac_key, &[1; 16], b"plain"),
+            }))
+            .unwrap();
+            assert_eq!(decrypt_cipher(&cipher, &key).unwrap().name, "plain");
+        }
+    }
+
+    /// An account with V2 encryption as Bitwarden's own clients create it: registered in the
+    /// web vault of Vaultwarden 1.38.0, items added with the Bitwarden CLI 2026.11.2. It only
+    /// ever existed on a throwaway server.
+    #[test]
+    fn test_decrypt_vault_of_a_real_v2_account() {
+        use crate::vault::crypto::{decrypt_symmetric_key, make_master_key, KDF_PBKDF2};
+
+        let sync: SyncResponse =
+            serde_json::from_str(include_str!("testdata/v2-account.json")).unwrap();
+        let master_key = make_master_key(
+            "CorrectHorseBatteryStaple1!",
+            &sync.profile.email,
+            KDF_PBKDF2,
+            600_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let user_key = decrypt_symmetric_key(&sync.profile.key, &master_key).unwrap();
+        assert!(matches!(user_key, VaultKey::Aead(_)));
+
+        let (cache, skips) = decrypt_vault(&sync, &user_key);
+        assert_eq!(skips.total(), 0);
+        assert_eq!(cache.items.len(), 4);
+
+        let login = lookup_item(&cache, "db-login", None).unwrap();
+        assert_eq!(login.username, "app");
+        assert_eq!(login.password, "p@ss-1");
+        assert_eq!(login.notes, "some notes ü");
+        assert_eq!(login.uri, "https://db.example.com");
+        let token = SecretSource::Custom("API_TOKEN".into());
+        assert_eq!(extract_value(login, &token).unwrap(), "tok-1");
+        assert!(matches!(
+            extract_value(login, &SecretSource::Custom("linked".into())),
+            Err(LookupError::CustomFieldLinked { .. })
+        ));
+
+        let note = lookup_item(&cache, "a-note", None).unwrap();
+        assert_eq!(note.notes, "note body");
+        assert!(lookup_item(&cache, "a-card", None).is_ok());
+
+        let org_login = lookup_item(&cache, "org-login", Some("kubernetes secrets")).unwrap();
+        assert_eq!(org_login.username, "orguser");
+        assert_eq!(org_login.password, "org-pass");
     }
 }

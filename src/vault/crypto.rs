@@ -16,6 +16,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
+use super::cose::{self, AeadKey, ContentType};
+
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
@@ -24,6 +26,7 @@ pub const ENC_TYPE_AES_CBC256_B64: u8 = 0;
 pub const ENC_TYPE_AES_CBC256_HMAC_SHA256_B64: u8 = 2;
 pub const ENC_TYPE_RSA2048_OAEP_SHA256_B64: u8 = 3;
 pub const ENC_TYPE_RSA2048_OAEP_SHA1_B64: u8 = 4;
+pub const ENC_TYPE_COSE_ENCRYPT0_B64: u8 = 7;
 
 /// KDF type constants.
 pub const KDF_PBKDF2: u32 = 0;
@@ -67,6 +70,14 @@ pub enum CryptoError {
     Hkdf,
     #[error("empty encrypted key")]
     EmptyKey,
+    #[error("encrypted with a different key or algorithm than expected")]
+    WrongKey,
+    #[error("COSE error: {0}")]
+    Cose(String),
+    #[error("encrypted data has an unexpected type: {0:?}")]
+    UnexpectedContent(ContentType),
+    #[error("cannot read encrypted item: {0}")]
+    Blob(String),
 }
 
 /// AES-256 symmetric key: 32-byte enc key + 32-byte MAC key.
@@ -76,11 +87,53 @@ pub struct SymmetricKey {
     pub mac_key: Vec<u8>,
 }
 
+impl SymmetricKey {
+    /// Split 64 bytes into the encryption and MAC keys.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != 64 {
+            return Err(CryptoError::SymKeyLength(bytes.len()));
+        }
+        Ok(Self {
+            enc_key: bytes[..32].to_vec(),
+            mac_key: bytes[32..].to_vec(),
+        })
+    }
+}
+
+/// A user, organization, or item key.
+#[derive(Clone, Debug)]
+pub enum VaultKey {
+    /// AES-CBC with HMAC: every key of accounts without V2 encryption, and the
+    /// organization and item keys of accounts with it.
+    CbcHmac(SymmetricKey),
+    /// The user key of accounts with V2 encryption, and the keys of their items' content.
+    Aead(AeadKey),
+}
+
+impl From<SymmetricKey> for VaultKey {
+    fn from(key: SymmetricKey) -> Self {
+        Self::CbcHmac(key)
+    }
+}
+
+impl VaultKey {
+    /// Read a decrypted key that has no content type. The length tells the formats apart:
+    /// COSE keys are padded to more than 64 bytes.
+    fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() > 64 {
+            cose::parse_key(cose::unpad(bytes)?)
+        } else {
+            Ok(SymmetricKey::from_bytes(bytes)?.into())
+        }
+    }
+}
+
 /// A parsed Bitwarden cipher string.
 ///
 /// AES format:  `<type>.<iv_b64>|<ct_b64>|<mac_b64>`  (type 2)
 ///              `<type>.<iv_b64>|<ct_b64>`             (type 0)
 /// RSA format:  `<type>.<ct_b64>`                      (types 3, 4)
+/// COSE format: `<type>.<message_b64>`                 (type 7)
 #[derive(Debug)]
 pub struct CipherString {
     pub enc_type: u8,
@@ -147,19 +200,47 @@ impl CipherString {
                     mac: vec![],
                 })
             }
+            ENC_TYPE_COSE_ENCRYPT0_B64 => Ok(CipherString {
+                enc_type,
+                iv: vec![],
+                ct: BASE64.decode(rest)?,
+                mac: vec![],
+            }),
             t => Err(CryptoError::UnsupportedType(t)),
+        }
+    }
+
+    /// Decrypt with any key. Only type 7 says what it contains; it is `None` for the others.
+    fn open(&self, key: &VaultKey) -> Result<(Vec<u8>, Option<ContentType>), CryptoError> {
+        if self.enc_type == ENC_TYPE_COSE_ENCRYPT0_B64 {
+            let (plaintext, content_type) = cose::decrypt(&self.ct, key)?;
+            return Ok((plaintext, Some(content_type)));
+        }
+        match key {
+            VaultKey::CbcHmac(key) => Ok((self.decrypt(key)?, None)),
+            VaultKey::Aead(_) => Err(CryptoError::WrongKey),
+        }
+    }
+
+    /// Decrypt content of a known type.
+    fn open_as(&self, key: &VaultKey, expected: ContentType) -> Result<Vec<u8>, CryptoError> {
+        match self.open(key)? {
+            (_, Some(actual)) if actual != expected => Err(CryptoError::UnexpectedContent(actual)),
+            (plaintext, _) => Ok(plaintext),
+        }
+    }
+
+    /// Decrypt another symmetric key.
+    fn open_key(&self, key: &VaultKey) -> Result<VaultKey, CryptoError> {
+        match self.open(key)? {
+            (bytes, None | Some(ContentType::LegacyKey)) => VaultKey::from_bytes(&bytes),
+            (bytes, Some(ContentType::CoseKey)) => cose::parse_key(&bytes),
+            (_, Some(other)) => Err(CryptoError::UnexpectedContent(other)),
         }
     }
 
     /// Decrypt using a symmetric key (AES-CBC). Verifies HMAC when present (type 2).
     pub fn decrypt(&self, key: &SymmetricKey) -> Result<Vec<u8>, CryptoError> {
-        if self.iv.len() != 16 {
-            return Err(CryptoError::InvalidIv(self.iv.len()));
-        }
-        if self.ct.is_empty() || !self.ct.len().is_multiple_of(16) {
-            return Err(CryptoError::InvalidCiphertext(self.ct.len()));
-        }
-
         // Verify HMAC for type 2.
         if self.enc_type == ENC_TYPE_AES_CBC256_HMAC_SHA256_B64 {
             if key.mac_key.is_empty() {
@@ -175,29 +256,12 @@ impl CipherString {
             }
         }
 
-        // AES-256-CBC decrypt.
-        let enc_key: &[u8; 32] = key
-            .enc_key
-            .as_slice()
-            .try_into()
-            .map_err(|_| CryptoError::Format("enc_key must be 32 bytes".into()))?;
-        let iv: &[u8; 16] = self
-            .iv
-            .as_slice()
-            .try_into()
-            .map_err(|_| CryptoError::InvalidIv(self.iv.len()))?;
-
-        let mut buf = self.ct.clone();
-        Aes256CbcDec::new(enc_key.into(), iv.into())
-            .decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buf)
-            .map_err(|e| CryptoError::Format(format!("AES-CBC decrypt: {e}")))?;
-
-        pkcs7_unpad(&buf, 16)
+        aes_cbc_decrypt(&key.enc_key, &self.iv, &self.ct)
     }
 
     /// Decrypt to a UTF-8 string.
-    pub fn decrypt_to_string(&self, key: &SymmetricKey) -> Result<String, CryptoError> {
-        let bytes = self.decrypt(key)?;
+    pub fn decrypt_to_string(&self, key: &VaultKey) -> Result<String, CryptoError> {
+        let bytes = self.open_as(key, ContentType::Text)?;
         String::from_utf8(bytes).map_err(|e| CryptoError::Format(format!("UTF-8 decode: {e}")))
     }
 
@@ -224,7 +288,7 @@ impl CipherString {
 
 /// Parse and decrypt a Bitwarden cipher string in one call.
 /// Returns an empty string for empty input (matches Go `DecryptStr`).
-pub fn decrypt_str(s: &str, key: &SymmetricKey) -> Result<String, CryptoError> {
+pub fn decrypt_str(s: &str, key: &VaultKey) -> Result<String, CryptoError> {
     if s.is_empty() {
         return Ok(String::new());
     }
@@ -303,70 +367,60 @@ pub fn stretch_key(master_key: &[u8]) -> Result<SymmetricKey, CryptoError> {
 
 /// Decrypt the user's encrypted symmetric key from the login response.
 ///
-/// Tries HKDF-stretched master key first; falls back to legacy (master key used directly).
-/// The decrypted result must be 64 bytes: `enc_key[0..32]` + `mac_key[32..64]`.
+/// It is encrypted with the HKDF-stretched master key, or with the master key itself in
+/// some old accounts.
 pub fn decrypt_symmetric_key(
     encrypted_key: &str,
     master_key: &[u8],
-) -> Result<SymmetricKey, CryptoError> {
+) -> Result<VaultKey, CryptoError> {
     if encrypted_key.is_empty() {
         return Err(CryptoError::EmptyKey);
     }
 
     let cs = CipherString::parse(encrypted_key)?;
 
-    // Try modern HKDF-stretched key first.
-    let stretched = stretch_key(master_key)?;
-    let decrypted = match cs.decrypt(&stretched) {
-        Ok(d) => d,
-        Err(_) => {
-            // Legacy fallback: master key used directly as enc key (no MAC).
-            let legacy = SymmetricKey {
-                enc_key: master_key.to_vec(),
-                mac_key: vec![],
-            };
-            cs.decrypt(&legacy).map_err(|_| {
-                CryptoError::Format("decrypt symmetric key (tried stretched + legacy)".into())
-            })?
-        }
-    };
-
-    if decrypted.len() != 64 {
-        return Err(CryptoError::SymKeyLength(decrypted.len()));
+    let stretched = stretch_key(master_key)?.into();
+    if cs.enc_type != ENC_TYPE_AES_CBC256_B64 {
+        return cs.open_key(&stretched);
     }
 
-    Ok(SymmetricKey {
-        enc_key: decrypted[..32].to_vec(),
-        mac_key: decrypted[32..].to_vec(),
+    // Legacy accounts without a MAC may use the master key directly.
+    cs.open_key(&stretched).or_else(|_| {
+        let legacy = SymmetricKey {
+            enc_key: master_key.to_vec(),
+            mac_key: vec![],
+        };
+        cs.open_key(&legacy.into()).map_err(|_| {
+            CryptoError::Format("decrypt symmetric key (tried stretched + legacy)".into())
+        })
     })
 }
 
-/// Decrypt the user's AES-encrypted RSA private key from the sync response.
+/// Decrypt the user's RSA private key from the sync response.
 ///
-/// The private key is AES-CBC encrypted with the user's symmetric key.
+/// The private key is encrypted with the user's symmetric key.
 /// When decrypted it is a PKCS8 DER-encoded RSA private key.
 pub fn decrypt_private_key(
     encrypted_private_key: &str,
-    sym_key: &SymmetricKey,
+    sym_key: &VaultKey,
 ) -> Result<RsaPrivateKey, CryptoError> {
     if encrypted_private_key.is_empty() {
         return Err(CryptoError::EmptyKey);
     }
 
     let cs = CipherString::parse(encrypted_private_key)?;
-    let der_bytes = cs.decrypt(sym_key)?;
+    let der_bytes = cs.open_as(sym_key, ContentType::Pkcs8)?;
 
     RsaPrivateKey::from_pkcs8_der(&der_bytes).map_err(|e| CryptoError::Pkcs8(e.to_string()))
 }
 
 /// Decrypt an organisation's symmetric key using the user's RSA private key.
 ///
-/// The org key is RSA-OAEP encrypted. When decrypted it is 64 bytes:
-/// `enc_key[0..32]` + `mac_key[32..64]`.
+/// The org key is RSA-OAEP encrypted, also for accounts with V2 encryption.
 pub fn decrypt_org_key(
     encrypted_org_key: &str,
     private_key: &RsaPrivateKey,
-) -> Result<SymmetricKey, CryptoError> {
+) -> Result<VaultKey, CryptoError> {
     if encrypted_org_key.is_empty() {
         return Err(CryptoError::EmptyKey);
     }
@@ -374,33 +428,37 @@ pub fn decrypt_org_key(
     let cs = CipherString::parse(encrypted_org_key)?;
     let decrypted = cs.decrypt_rsa(private_key)?;
 
-    if decrypted.len() != 64 {
-        return Err(CryptoError::OrgKeyLength(decrypted.len()));
-    }
-
-    Ok(SymmetricKey {
-        enc_key: decrypted[..32].to_vec(),
-        mac_key: decrypted[32..].to_vec(),
+    VaultKey::from_bytes(&decrypted).map_err(|e| match e {
+        CryptoError::SymKeyLength(len) => CryptoError::OrgKeyLength(len),
+        e => e,
     })
 }
 
 /// Decrypt a per-item cipher key (`cipher.key`) with the user or organization key.
-/// The plaintext is a 64-byte symmetric key: `enc_key[0..32]` + `mac_key[32..64]`.
-pub fn decrypt_cipher_key(
-    encrypted_key: &str,
-    key: &SymmetricKey,
-) -> Result<SymmetricKey, CryptoError> {
+pub fn decrypt_cipher_key(encrypted_key: &str, key: &VaultKey) -> Result<VaultKey, CryptoError> {
     if encrypted_key.is_empty() {
         return Err(CryptoError::EmptyKey);
     }
-    let decrypted = CipherString::parse(encrypted_key)?.decrypt(key)?;
-    if decrypted.len() != 64 {
-        return Err(CryptoError::SymKeyLength(decrypted.len()));
+    CipherString::parse(encrypted_key)?.open_key(key)
+}
+
+/// Decrypt AES-256-CBC and remove the PKCS#7 padding. Doesn't authenticate the ciphertext.
+pub(super) fn aes_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let key: &[u8; 32] = key
+        .try_into()
+        .map_err(|_| CryptoError::Format("enc_key must be 32 bytes".into()))?;
+    let iv: &[u8; 16] = iv
+        .try_into()
+        .map_err(|_| CryptoError::InvalidIv(iv.len()))?;
+    if ct.is_empty() || !ct.len().is_multiple_of(16) {
+        return Err(CryptoError::InvalidCiphertext(ct.len()));
     }
-    Ok(SymmetricKey {
-        enc_key: decrypted[..32].to_vec(),
-        mac_key: decrypted[32..].to_vec(),
-    })
+
+    let mut buf = ct.to_vec();
+    Aes256CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(&mut buf)
+        .map_err(|e| CryptoError::Format(format!("AES-CBC decrypt: {e}")))?;
+    pkcs7_unpad(&buf, 16)
 }
 
 /// Remove PKCS#7 padding from a block-aligned buffer.
@@ -568,7 +626,7 @@ mod tests {
 
         let s = make_type2_cipherstring(&enc_key, &mac_key, &iv, b"Hello, Vaultwarden!");
         let cs = CipherString::parse(&s).unwrap();
-        let result = cs.decrypt_to_string(&key).unwrap();
+        let result = cs.decrypt_to_string(&key.into()).unwrap();
         assert_eq!(result, "Hello, Vaultwarden!");
     }
 
@@ -650,7 +708,7 @@ mod tests {
 
     #[test]
     fn test_decrypt_str_empty() {
-        let key = SymmetricKey::default();
+        let key = SymmetricKey::default().into();
         let result = decrypt_str("", &key).unwrap();
         assert_eq!(result, "");
     }
@@ -744,13 +802,13 @@ mod tests {
         };
 
         let s = make_type2_cipherstring(&enc_key, &mac_key, &iv, der_bytes.as_bytes());
-        let decrypted_key = decrypt_private_key(&s, &sym_key).unwrap();
+        let decrypted_key = decrypt_private_key(&s, &sym_key.into()).unwrap();
         assert_eq!(decrypted_key.n(), private_key.n());
     }
 
     #[test]
     fn test_decrypt_private_key_empty() {
-        let key = SymmetricKey::default();
+        let key = SymmetricKey::default().into();
         assert!(matches!(
             decrypt_private_key("", &key),
             Err(CryptoError::EmptyKey)
@@ -777,7 +835,9 @@ mod tests {
             .unwrap();
         let s = format!("4.{}", BASE64.encode(&ciphertext));
 
-        let org_key = decrypt_org_key(&s, &private_key).unwrap();
+        let VaultKey::CbcHmac(org_key) = decrypt_org_key(&s, &private_key).unwrap() else {
+            panic!("expected an AES-CBC key");
+        };
         for i in 0..32usize {
             assert_eq!(org_key.enc_key[i], i as u8);
             assert_eq!(org_key.mac_key[i], (i + 64) as u8);
@@ -810,6 +870,88 @@ mod tests {
         assert!(matches!(
             decrypt_org_key(&s, &private_key),
             Err(CryptoError::OrgKeyLength(32))
+        ));
+    }
+
+    use crate::vault::cose::testing::{self, key as cose_key, XAES};
+
+    /// The user key of a V2 account is a padded COSE key in a type 2 cipher string.
+    #[test]
+    fn decrypts_the_user_key_of_a_v2_account() {
+        let master_key = [5u8; 32];
+        let stretched = stretch_key(&master_key).unwrap();
+        let encrypted = make_type2_cipherstring(
+            &stretched.enc_key.try_into().unwrap(),
+            &stretched.mac_key.try_into().unwrap(),
+            &[1; 16],
+            &testing::pad(&testing::key_bytes(XAES, 7), 100),
+        );
+        let user_key = decrypt_symmetric_key(&encrypted, &master_key).unwrap();
+
+        let text = testing::cipher_string(&testing::encrypt(
+            testing::header(XAES, 7, testing::TEXT),
+            &cose_key(XAES, 7),
+            &testing::pad(b"hello", 32),
+        ));
+        assert_eq!(decrypt_str(&text, &user_key).unwrap(), "hello");
+
+        assert!(matches!(
+            decrypt_symmetric_key(&encrypted, &[6u8; 32]),
+            Err(CryptoError::MacMismatch)
+        ));
+    }
+
+    #[test]
+    fn decrypts_the_user_key_encrypted_with_the_unstretched_master_key() {
+        let master_key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let plain: Vec<u8> = (100..164).collect();
+        let type2 = make_type2_cipherstring(&master_key, &[0; 32], &[1; 16], &plain);
+        let parts: Vec<&str> = type2[2..].split('|').collect();
+        let type0 = format!("0.{}|{}", parts[0], parts[1]);
+        let VaultKey::CbcHmac(key) = decrypt_symmetric_key(&type0, &master_key).unwrap() else {
+            panic!("expected an AES-CBC key");
+        };
+        assert_eq!(key.enc_key, plain[..32]);
+        assert_eq!(key.mac_key, plain[32..]);
+    }
+
+    /// One kind of encrypted data must not be accepted in place of another.
+    #[test]
+    fn type_7_content_types_are_checked() {
+        let key = cose_key(XAES, 7);
+        let sealed = |content_type, plaintext: &[u8]| {
+            testing::cipher_string(&testing::encrypt(
+                testing::header(XAES, 7, content_type),
+                &key,
+                plaintext,
+            ))
+        };
+        let item_key = sealed(testing::LEGACY_KEY, &[3u8; 64]);
+        assert!(matches!(
+            decrypt_cipher_key(&item_key, &key),
+            Ok(VaultKey::CbcHmac(_))
+        ));
+        assert!(matches!(
+            decrypt_str(&item_key, &key),
+            Err(CryptoError::UnexpectedContent(ContentType::LegacyKey))
+        ));
+        assert!(matches!(
+            decrypt_private_key(&item_key, &key),
+            Err(CryptoError::UnexpectedContent(ContentType::LegacyKey))
+        ));
+        let text = sealed(testing::TEXT, &testing::pad(&[3u8; 64], 32));
+        assert!(matches!(
+            decrypt_cipher_key(&text, &key),
+            Err(CryptoError::UnexpectedContent(ContentType::Text))
+        ));
+    }
+
+    #[test]
+    fn a_cose_key_does_not_decrypt_older_cipher_strings() {
+        let s = make_type2_cipherstring(&[1; 32], &[2; 32], &[3; 16], b"x");
+        assert!(matches!(
+            decrypt_str(&s, &cose_key(XAES, 1)),
+            Err(CryptoError::WrongKey)
         ));
     }
 }

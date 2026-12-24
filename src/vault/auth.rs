@@ -5,9 +5,15 @@ use serde::Deserialize;
 use thiserror::Error;
 use tracing::{debug, info};
 
-use super::crypto::{
-    decrypt_symmetric_key, hash_password, make_master_key, CryptoError, SymmetricKey,
-};
+use super::crypto::{decrypt_symmetric_key, hash_password, make_master_key, CryptoError, VaultKey};
+
+/// Bitwarden client version sent when logging in. Vaultwarden 1.38 rejects logins without it.
+///
+/// Servers use it to turn away clients that can't read an account's encryption, so it must
+/// not claim more than we support. 2026.10.1 is the first version for "V2 encryption"
+/// (see `cose.rs`). It is not sent with `/api/sync`, where it would add SSH key items to the
+/// response.
+const CLIENT_VERSION: (&str, &str) = ("Bitwarden-Client-Version", "2026.10.1");
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -17,6 +23,11 @@ pub enum AuthError {
     Server { status: u16, body: String },
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
+    #[error(
+        "Vaultwarden requires a newer client for this account, probably because of its \
+         encryption; upgrade the operator"
+    )]
+    ClientTooOld,
     #[error("no refresh token available")]
     NoRefreshToken,
     #[error("profile key is empty")]
@@ -94,7 +105,7 @@ pub async fn authenticate(
     client_id: Option<&str>,
     client_secret: Option<&str>,
     device_id: &str,
-) -> Result<(String, String, u64, SymmetricKey), AuthError> {
+) -> Result<(String, String, u64, VaultKey), AuthError> {
     // Step 1: KDF params.
     let pre = prelogin(http, base_url, email).await?;
     info!(
@@ -163,6 +174,7 @@ pub async fn refresh_token(
 
     let resp = http
         .post(format!("{base_url}/identity/connect/token"))
+        .header(CLIENT_VERSION.0, CLIENT_VERSION.1)
         .form(&params)
         .send()
         .await?;
@@ -233,6 +245,7 @@ async fn do_token_request(
 ) -> Result<TokenResponse, AuthError> {
     let resp = http
         .post(format!("{base_url}/identity/connect/token"))
+        .header(CLIENT_VERSION.0, CLIENT_VERSION.1)
         .form(params)
         .send()
         .await?;
@@ -240,7 +253,7 @@ async fn do_token_request(
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        return Err(AuthError::Server { status, body });
+        return Err(login_error(status, body));
     }
 
     Ok(resp.json::<TokenResponse>().await?)
@@ -268,4 +281,39 @@ async fn fetch_profile_key(
         return Err(AuthError::EmptyProfileKey);
     }
     Ok(r.profile.key)
+}
+
+/// The error for a rejected login.
+fn login_error(status: u16, body: String) -> AuthError {
+    let code = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| Some(v.get("error")?.as_str()?.to_string()));
+    match code.as_deref() {
+        Some("invalid_client_version") => AuthError::ClientTooOld,
+        _ => AuthError::Server { status, body },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_login_error() {
+        let v2 = r#"{"error":"invalid_client_version","error_description":"Please update your app to continue using Bitwarden"}"#;
+        assert!(matches!(
+            login_error(400, v2.to_string()),
+            AuthError::ClientTooOld
+        ));
+        for other in [
+            r#"{"error":"invalid_grant"}"#,
+            r#"{"error":""}"#,
+            "not json",
+        ] {
+            assert!(matches!(
+                login_error(400, other.to_string()),
+                AuthError::Server { status: 400, .. }
+            ));
+        }
+    }
 }
