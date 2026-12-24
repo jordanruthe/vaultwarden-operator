@@ -22,6 +22,9 @@ spec:
         {{- range .Values.networkPolicy.ingressPorts }}
         - port: {{ .port }}
           protocol: {{ .protocol }}
+        {{- else }}
+        - port: {{ .Values.healthPort }}
+          protocol: TCP
         {{- end }}
   egress:
     - ports:

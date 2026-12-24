@@ -116,7 +116,7 @@ kubectl delete crd vaultwardensecrets.secrets.vaultwarden.io
 | `readinessProbe.initialDelaySeconds` | int | `5` | Readiness probe initial delay |
 | `readinessProbe.periodSeconds` | int | `10` | Readiness probe period |
 | `networkPolicy.enabled` | bool | `true` | Enable NetworkPolicy |
-| `networkPolicy.ingressPorts` | list | port 8081/TCP | Allowed ingress ports |
+| `networkPolicy.ingressPorts` | list | `[]` | Allowed ingress ports; empty means `healthPort` |
 | `networkPolicy.egressPorts` | list | 53/UDP, 53/TCP, 443/TCP, 6443/TCP | Allowed egress ports |
 | `nodeSelector` | object | `{}` | Node selector |
 | `tolerations` | list | `[]` | Tolerations |

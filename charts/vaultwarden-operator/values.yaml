@@ -110,10 +110,9 @@ readinessProbe:
 networkPolicy:
   # -- Enable the NetworkPolicy that restricts operator pod traffic.
   enabled: true
-  # -- Ports allowed for ingress (health probes and Prometheus metrics).
-  ingressPorts:
-    - port: 8081
-      protocol: TCP
+  # -- Ports allowed for ingress (health probes and Prometheus metrics). Empty means
+  # healthPort.
+  ingressPorts: []
   # -- Ports allowed for egress. Add the port of your Vaultwarden instance if it isn't
   # 443. For a Service inside the cluster, that is the port of the pod (targetPort).
   egressPorts:

@@ -41,7 +41,7 @@ pub enum SyncError {
 /// Deserialize a field that the server may send as an explicit `null` (Vaultwarden does
 /// this for e.g. `fields`, `uris` and `privateKey`). `#[serde(default)]` alone only covers
 /// a *missing* key; an explicit `null` would otherwise fail the whole `/api/sync` decode.
-fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(super) fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -510,24 +510,22 @@ pub fn decrypt_cipher(cipher: &SyncCipher, key: &VaultKey) -> Result<DecryptedIt
 
     let mut fields = Vec::with_capacity(cipher.fields.len());
     for field in &cipher.fields {
-        let fname = field
-            .name
-            .as_deref()
-            .map(|n| decrypt_str(n, key).unwrap_or_default())
-            .unwrap_or_default();
-        let fvalue = field
-            .value
-            .as_deref()
-            .map(|v| decrypt_str(v, key))
-            .transpose()?
-            .unwrap_or_default();
-        if !fname.is_empty() {
-            fields.push(CustomField {
-                name: fname,
-                value: fvalue,
-                field_type: field.field_type,
-            });
+        let name = match &field.name {
+            Some(n) => decrypt_str(n, key)?,
+            None => String::new(),
+        };
+        if name.is_empty() {
+            continue;
         }
+        let value = match &field.value {
+            Some(v) if field.field_type != FIELD_TYPE_LINKED => decrypt_str(v, key)?,
+            _ => String::new(),
+        };
+        fields.push(CustomField {
+            name,
+            value,
+            field_type: field.field_type,
+        });
     }
 
     Ok(DecryptedItem {
@@ -1319,18 +1317,30 @@ mod tests {
         let (key, enc_key, mac_key) = make_key();
         let good = |s: &[u8]| encrypt_type2(&enc_key, &mac_key, &[1; 16], s);
         let bad = encrypt_type2(&enc_key, &[9; 32], &[1; 16], b"x");
-        let item = |password: &str, field: &str| -> SyncCipher {
+        let item_with = |password: &str, field: serde_json::Value| -> SyncCipher {
             serde_json::from_value(serde_json::json!({
                 "id": "1", "type": 1, "organizationId": null, "card": null,
                 "name": good(b"db"), "notes": good(b"just a note"),
                 "login": {"password": password},
-                "fields": [{"name": good(b"token"), "value": field, "type": 0}],
+                "fields": [field],
             }))
             .unwrap()
+        };
+        let item = |password: &str, value: &str| {
+            item_with(
+                password,
+                serde_json::json!({"name": good(b"token"), "value": value, "type": 0}),
+            )
         };
         assert!(decrypt_cipher(&item(&good(b"p"), &good(b"t")), &key).is_ok());
         assert!(decrypt_cipher(&item(&bad, &good(b"t")), &key).is_err());
         assert!(decrypt_cipher(&item("", &bad), &key).is_err());
+
+        let field = |field| decrypt_cipher(&item_with("", field), &key);
+        assert!(field(serde_json::json!({"name": bad, "value": good(b"t"), "type": 0})).is_err());
+        // These values are never used.
+        assert!(field(serde_json::json!({"name": null, "value": bad, "type": 0})).is_ok());
+        assert!(field(serde_json::json!({"name": good(b"l"), "value": bad, "type": 3})).is_ok());
     }
 
     /// An account with V2 encryption as Bitwarden's own clients create it: registered in the

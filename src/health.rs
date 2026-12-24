@@ -21,14 +21,18 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
 pub const DEFAULT_PORT: u16 = 8081;
 
-/// Start the health probe server on all interfaces.
-///
-/// Runs until the process exits or the task is cancelled.
-pub async fn serve(port: u16, metrics: Arc<Metrics>) {
+/// Listen on all interfaces.
+pub async fn bind(port: u16) -> anyhow::Result<TcpListener> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = TcpListener::bind(addr).await.expect("bind health server");
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("health server cannot listen on {addr}: {e}"))?;
     info!(%addr, "health server listening");
+    Ok(listener)
+}
 
+/// Run the health probe server until the process exits or the task is cancelled.
+pub async fn serve(listener: TcpListener, metrics: Arc<Metrics>) {
     loop {
         match listener.accept().await {
             Ok((mut stream, _peer)) => {

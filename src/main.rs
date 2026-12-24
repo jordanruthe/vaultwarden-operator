@@ -46,6 +46,10 @@ const DEFAULT_VAULT_CACHE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 6
 /// Overridable via `VAULT_CACHE_MIN_REFRESH_INTERVAL`.
 const DEFAULT_VAULT_CACHE_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long running reconciles may take to finish after SIGTERM. Together with releasing
+/// the lease (up to 5s) this fits in the pod's termination grace period of 10s.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Read a duration from an environment variable, falling back to `default` when the
 /// variable is unset, empty, or fails to parse (a parse failure is logged and does not
 /// prevent startup).
@@ -111,7 +115,8 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid HEALTH_PORT {port:?}: {e}"))?,
         None => health::DEFAULT_PORT,
     };
-    tokio::spawn(health::serve(health_port, metrics.clone()));
+    let health_listener = health::bind(health_port).await?;
+    tokio::spawn(health::serve(health_listener, metrics.clone()));
 
     // ---------------------------------------------------------------------------
     // Leader election
@@ -123,7 +128,8 @@ async fn main() -> anyhow::Result<()> {
     // Once `acquire` returns, this process is the active leader.
     // ---------------------------------------------------------------------------
     let leader_cfg = leader::LeaderConfig::from_env(&kube_client);
-    let lease_lock = Arc::new(leader::acquire(kube_client.clone(), &leader_cfg).await);
+    let (lease_lock, acquired_at) = leader::acquire(kube_client.clone(), &leader_cfg).await;
+    let lease_lock = Arc::new(lease_lock);
 
     // ---------------------------------------------------------------------------
     // Lease renewal task
@@ -131,46 +137,44 @@ async fn main() -> anyhow::Result<()> {
     // Started right after winning the lease: startup below (vault login with retries,
     // migration) can outlast the lease TTL, and a second replica would take over.
     //
-    // When leadership is lost (or renewal fails too many times) `keep_renewing`
-    // returns, signalling via a oneshot channel so the operator shuts down.
+    // When leadership is lost (or can't be renewed in time) `keep_renewing` returns,
+    // signalling via a oneshot channel so the operator exits.
     // ---------------------------------------------------------------------------
     let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel::<()>();
     let lease_lock_renew = lease_lock.clone();
     let renewal = tokio::spawn(async move {
-        leader::keep_renewing(&lease_lock_renew, &leader_cfg).await;
+        leader::keep_renewing(&lease_lock_renew, acquired_at, &leader_cfg).await;
         let _ = lease_lost_tx.send(());
     });
 
-    // ---------------------------------------------------------------------------
-    // Graceful shutdown future
-    //
-    // Startup and the controller stop when EITHER:
-    //   - SIGTERM/SIGINT is received (normal pod termination / rollout), or
-    //   - the lease is lost (lease_lost_rx fires).
-    // ---------------------------------------------------------------------------
-    let shutdown = async move {
-        tokio::select! {
-            _ = sigterm_or_ctrlc() => {
-                info!("signal received; shutting down");
-            }
-            _ = async { lease_lost_rx.await.ok(); } => {
-                warn!("leadership lost; shutting down and exiting");
-            }
-        }
-    }
-    .boxed()
-    .shared();
+    let signal = sigterm_or_ctrlc().boxed().shared();
+    let work = async {
+        info!("running as leader; initializing vault client");
+        let started = tokio::select! {
+            started = start(&kube_client, metrics) => started?,
+            _ = signal.clone() => return Ok(()),
+        };
+        run_controller(started, signal.clone()).await;
+        Ok(())
+    };
+    let out_of_time = async {
+        signal.clone().await;
+        info!("signal received; shutting down");
+        tokio::time::sleep(SHUTDOWN_TIMEOUT).await;
+    };
 
-    info!("running as leader; initializing vault client");
     let result = tokio::select! {
-        started = start(&kube_client, metrics) => match started {
-            Ok(started) => {
-                run_controller(started, shutdown).await;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        },
-        _ = shutdown.clone() => Ok(()),
+        // A successor may start soon, so stop at once: dropping the controller aborts
+        // running reconciles. The lease isn't ours to release anymore.
+        _ = lease_lost_rx => {
+            warn!("leadership lost; exiting");
+            return Ok(());
+        }
+        result = work => result,
+        _ = out_of_time => {
+            warn!("reconciles still running at the shutdown timeout; aborting them");
+            Ok(())
+        }
     };
 
     // Best-effort step-down, so that a successor can acquire the lease immediately. Renewal
@@ -242,6 +246,18 @@ async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<St
         info!("no vault access policy; every namespace can read the whole account");
     }
 
+    // Without the v1 CRD the controller would wait forever while looking healthy. Exiting
+    // makes the problem visible, and the restart picks up a CRD applied in the meantime.
+    Api::<VaultwardenSecret>::all(kube_client.clone())
+        .list_metadata(&ListParams::default().limit(1))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "cannot list VaultwardenSecrets as secrets.vaultwarden.io/v1; is the CRD of \
+                 this operator version installed? {e}"
+            )
+        })?;
+
     // ---------------------------------------------------------------------------
     // Vault client init (fails fast → process exits if Vaultwarden is unreachable)
     // ---------------------------------------------------------------------------
@@ -257,18 +273,6 @@ async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<St
     .await?;
 
     info!("vault client ready");
-
-    // Without the v1 CRD the controller would wait forever while looking healthy. Exiting
-    // makes the problem visible, and the restart picks up a CRD applied in the meantime.
-    Api::<VaultwardenSecret>::all(kube_client.clone())
-        .list_metadata(&ListParams::default().limit(1))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot list VaultwardenSecrets as secrets.vaultwarden.io/v1; is the CRD of \
-                 this operator version installed? {e}"
-            )
-        })?;
 
     // Rewrite resources that still use the pre-1.0 `vaultwardenSecret` alias before
     // the controller reads them as v1, which requires `secretName`.

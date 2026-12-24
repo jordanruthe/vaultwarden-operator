@@ -91,7 +91,7 @@ pub struct VaultClient {
     /// Serializes on-demand refreshes triggered by cache misses, so a batch of
     /// reconciles failing at once collapses into a single re-sync.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes renewing the access token when it is about to expire.
+    /// Serializes renewing the session. Never held while waiting for `refresh_lock`.
     token_lock: Arc<tokio::sync::Mutex<()>>,
     /// Minimum time between on-demand refreshes (see `refresh_lock`). The
     /// background timer in `start_vault_cache_refresh` is unaffected by this.
@@ -179,10 +179,11 @@ impl VaultClient {
         &self,
         requests: &[SecretRequest],
     ) -> Result<Vec<String>, VaultError> {
+        let requested_at = Instant::now();
         match self.try_fetch_secrets(requests).await {
             Err(VaultError::Lookup(e)) if e.is_stale_miss() => {
                 debug!(err = %e, "cache miss; attempting on-demand refresh");
-                if self.refresh_if_due().await {
+                if self.refresh_if_due(requested_at).await {
                     self.try_fetch_secrets(requests).await
                 } else {
                     Err(VaultError::Lookup(e))
@@ -208,15 +209,20 @@ impl VaultClient {
     }
 
     /// Refresh the vault cache on demand if the cooldown since the last refresh
-    /// (background or on-demand) has elapsed. Returns whether a refresh actually ran.
+    /// (background or on-demand) has elapsed. Returns whether the cache was refreshed since
+    /// `requested_at`, be it by this call or by one it waited for.
     ///
     /// The cooldown check is repeated under `refresh_lock` so concurrent callers
     /// collapse into at most one sync per cooldown window instead of each racing
     /// past a stale check.
-    async fn refresh_if_due(&self) -> bool {
+    async fn refresh_if_due(&self, requested_at: Instant) -> bool {
         let _guard = self.refresh_lock.lock().await;
 
-        let since_last = self.inner.read().await.last_refresh_at.elapsed();
+        let last_refresh_at = self.inner.read().await.last_refresh_at;
+        if last_refresh_at >= requested_at {
+            return true;
+        }
+        let since_last = last_refresh_at.elapsed();
         if since_last < self.min_refresh_interval {
             debug!(?since_last, "on-demand refresh skipped; within cooldown");
             return false;
@@ -267,7 +273,10 @@ impl VaultClient {
             // Vaultwarden keeps sessions when an account is upgraded to V2 encryption, so
             // the token still works although everything is now encrypted with a new key.
             info!("the account's encryption key changed; logging in again");
-            self.re_authenticate().await?;
+            {
+                let _guard = self.token_lock.lock().await;
+                self.re_authenticate().await?;
+            }
             sync_resp = self.sync_or_reauth().await?;
         }
 
@@ -311,7 +320,7 @@ impl VaultClient {
         match fetch_sync(&self.http, &self.base_url, &access_token).await {
             Err(SyncError::Unauthorized) => {
                 warn!("401 during sync; refreshing token");
-                self.do_refresh_or_reauth().await?;
+                self.renew_rejected_token(&access_token).await?;
                 let access_token = self.inner.read().await.access_token.clone();
                 Ok(fetch_sync(&self.http, &self.base_url, &access_token).await?)
             }
@@ -404,6 +413,16 @@ impl VaultClient {
         Ok(())
     }
 
+    /// Renew the token after the server rejected `rejected`, unless that happened already.
+    async fn renew_rejected_token(&self, rejected: &str) -> Result<(), VaultError> {
+        let _guard = self.token_lock.lock().await;
+        if self.inner.read().await.access_token != rejected {
+            return Ok(());
+        }
+        self.do_refresh_or_reauth().await
+    }
+
+    /// The caller must hold `token_lock`.
     async fn do_refresh_or_reauth(&self) -> Result<(), VaultError> {
         let current_rt = self.inner.read().await.refresh_token.clone();
 
@@ -425,6 +444,7 @@ impl VaultClient {
         }
     }
 
+    /// The caller must hold `token_lock`.
     async fn re_authenticate(&self) -> Result<(), VaultError> {
         let (access_token, refresh_tok, expires_in, sym_key) = authenticate(
             &self.http,
@@ -602,26 +622,51 @@ mod tests {
         }
     }
 
-    /// Upgrading an account to V2 encryption keeps its sessions, so the operator has to
-    /// notice the new user key by itself.
-    #[tokio::test]
-    async fn logs_in_again_when_the_user_key_changes() {
+    async fn connect(server: &Arc<FakeServer>, min_refresh_interval: Duration) -> VaultClient {
         // main.rs installs it for the real process. Another test may have done so already.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let server = Arc::new(FakeServer::default());
-        let url = server.clone().serve().await;
-        let client = VaultClient::new(
-            url,
+        VaultClient::new(
+            server.clone().serve().await,
             "u@example.com",
             "pw",
             None,
             None,
-            Duration::ZERO,
+            min_refresh_interval,
             Arc::new(Metrics::default()),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A lookup that missed while another refresh was running must use its result.
+    #[tokio::test]
+    async fn a_refresh_since_the_request_counts_despite_the_cooldown() {
+        let client = connect(&Arc::default(), Duration::from_secs(3600)).await;
+        let missed_at = Instant::now();
+        client.refresh_vault_cache().await.unwrap();
+        assert!(client.refresh_if_due(missed_at).await);
+        assert!(!client.refresh_if_due(Instant::now()).await);
+    }
+
+    #[tokio::test]
+    async fn a_token_is_renewed_only_if_it_is_still_the_rejected_one() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        let logins = || server.logins.load(Ordering::SeqCst);
+        assert_eq!(logins(), 1);
+        client.renew_rejected_token("older").await.unwrap();
+        assert_eq!(logins(), 1);
+        client.renew_rejected_token("t").await.unwrap();
+        assert_eq!(logins(), 2);
+    }
+
+    /// Upgrading an account to V2 encryption keeps its sessions, so the operator has to
+    /// notice the new user key by itself.
+    #[tokio::test]
+    async fn logs_in_again_when_the_user_key_changes() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
         let request = [SecretRequest {
             name: "item".into(),
             vault: None,

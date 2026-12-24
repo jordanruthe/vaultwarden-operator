@@ -24,6 +24,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use super::crypto::{aes_cbc_decrypt, decrypt_cipher_key, CryptoError, SymmetricKey, VaultKey};
+use super::sync::null_as_default;
 
 // Bitwarden's algorithm ids, from COSE's private-use range.
 const ALG_XCHACHA20_POLY1305: i64 = -70000;
@@ -335,7 +336,7 @@ pub struct ItemBlob {
     pub name: String,
     pub notes: Option<String>,
     pub type_data: BlobTypeData,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<BlobField>,
 }
 
@@ -352,7 +353,7 @@ pub enum BlobTypeData {
 pub struct BlobLogin {
     pub username: Option<String>,
     pub password: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub uris: Vec<BlobUri>,
 }
 
@@ -749,6 +750,15 @@ mod tests {
         assert_eq!(item.fields[0].field_type, 1);
 
         assert!(decrypt_blob(&data, &key(CBC_HMAC, 8)).is_err());
+    }
+
+    #[test]
+    fn null_lists_are_empty() {
+        let doc = json!({"version": "1", "content": {"name": "n", "notes": null, "fields": null,
+            "typeData": {"type": "login", "username": null, "password": "p", "uris": null}}});
+        let item = decrypt_blob(&seal(envelope_header(), &doc), &key(CBC_HMAC, 7)).unwrap();
+        assert!(item.fields.is_empty());
+        assert!(matches!(item.type_data, BlobTypeData::Login(login) if login.uris.is_empty()));
     }
 
     #[test]
