@@ -4,6 +4,30 @@ entries:
   - annotations:
       licenses: MIT
     apiVersion: v2
+    appVersion: 1.0.1
+    created: "2026-12-25T17:13:53.576946553Z"
+    description: 'A Kubernetes operator that syncs secrets from a Vaultwarden (self-hosted
+      Bitwarden) instance into native Kubernetes Secret objects using client-side
+      Bitwarden crypto. '
+    digest: 41f10d543bdb5b58ee4f2beb081135cc3e05e63a7545de5124a26e48c507f962
+    keywords:
+    - vaultwarden
+    - bitwarden
+    - secrets
+    - operator
+    kubeVersion: '>=1.25.0-0'
+    maintainers:
+    - name: Jordan
+    name: vaultwarden-operator
+    sources:
+    - https://github.com/jordanruthe/vaultwarden-operator
+    type: application
+    urls:
+    - https://github.com/jordanruthe/vaultwarden-operator/releases/download/v1.0.1/vaultwarden-operator-1.0.1.tgz
+    version: 1.0.1
+  - annotations:
+      licenses: MIT
+    apiVersion: v2
     appVersion: 1.0.0
     created: "2026-12-25T15:32:53.704580994Z"
     description: 'A Kubernetes operator that syncs secrets from a Vaultwarden (self-hosted
@@ -217,4 +241,4 @@ entries:
     urls:
     - https://github.com/jordanruthe/vaultwarden-operator/releases/download/vaultwarden-operator-0.1.0/vaultwarden-operator-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-25T15:32:53.704615285Z"
+generated: "2026-12-25T17:13:53.576985276Z"
