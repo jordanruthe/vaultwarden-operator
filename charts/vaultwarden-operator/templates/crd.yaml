@@ -246,11 +246,12 @@ spec:
                       type: string
                   required:
                   - key
-                  - secretName
                   type: object
                   x-kubernetes-validations:
                   - message: vaultwardenSecret was removed in 1.0; rename it to secretName
                     rule: '!has(self.vaultwardenSecret)'
+                  - message: secretName is required
+                    rule: has(self.secretName) || has(self.vaultwardenSecret)
                 type: array
               defaultVault:
                 description: Default vault (Vaultwarden organization name) to search for all data entries; each entry may override this with its own `vault`. Unset = search the whole account (personal + all organizations).

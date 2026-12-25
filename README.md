@@ -144,9 +144,25 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
   `vaultwardenSecret was removed in 1.0; rename it to secretName`, so update those manifests too.
   Otherwise a GitOps tool keeps failing to sync them.
 - **You can't simply go back to a 0.x release.** The cluster stores resources as `v1` from now on, and
-  Kubernetes rejects the CRD of older releases, which doesn't have that version.
+  Kubernetes rejects the CRD of older releases, which doesn't have that version. See
+  [Rolling back from 1.0.0](#rolling-back-from-100).
 - **Kubernetes 1.25 or newer is required.** The rejection above relies on CEL validation rules.
 - Apply the new CRD before or together with the operator, as for every upgrade (`helm upgrade` does both).
+
+#### Rolling back from 1.0.0
+
+Stay on the 1.0 chart, which keeps its CRD, and run the 0.6.0 image:
+
+```sh
+helm upgrade vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
+  --namespace vaultwarden-operator-system --version 1.0.0 --reuse-values --set image.tag=0.6.0
+```
+
+Existing Secrets stay as they are and keep syncing. But 0.6.0 doesn't watch Secrets that 1.0 has
+updated: if one is deleted or edited, it is only restored at the next `syncInterval` (5 minutes by
+default). To restore it right away, [force a sync](#force-refresh).
+
+To return to 1.0, remove the `image.tag` override.
 
 #### Upgrading to 0.5.0
 

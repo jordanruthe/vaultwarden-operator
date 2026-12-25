@@ -69,10 +69,7 @@ async fn migrate_once(client: &Client, migrated: &mut usize) -> anyhow::Result<V
             .await
         {
             Ok(_) => {
-                info!(
-                    %namespace, %name,
-                    "migrated VaultwardenSecret: moved vaultwardenSecret to secretName"
-                );
+                info!(%namespace, %name, "migrated VaultwardenSecret: {}", describe(&value));
                 *migrated += 1;
             }
             // Deleted since it was listed.
@@ -81,6 +78,19 @@ async fn migrate_once(client: &Client, migrated: &mut usize) -> anyhow::Result<V
         }
     }
     Ok(failed)
+}
+
+/// What migrating `obj` changes, for the log.
+fn describe(obj: &Value) -> &'static str {
+    let has_alias = obj
+        .pointer("/spec/data")
+        .and_then(Value::as_array)
+        .is_some_and(|data| data.iter().any(|item| item.get(LEGACY_FIELD).is_some()));
+    if has_alias {
+        "replaced vaultwardenSecret with secretName"
+    } else {
+        "added an empty secretName to entries without one; set it to the item's name"
+    }
 }
 
 /// JSON patch that moves the `vaultwardenSecret` alias of each data entry into
@@ -277,6 +287,13 @@ mod tests {
         assert!(migration_patch(&cr(json!([{ "key": "a", "secretName": "" }]))).is_none());
         assert!(migration_patch(&cr(json!([]))).is_none());
         assert!(migration_patch(&json!({ "spec": {} })).is_none());
+    }
+
+    #[test]
+    fn describes_what_changed() {
+        let alias = cr(json!([{ "key": "a" }, { "key": "b", "vaultwardenSecret": "y" }]));
+        assert!(describe(&alias).starts_with("replaced vaultwardenSecret"));
+        assert!(describe(&cr(json!([{ "key": "a" }]))).starts_with("added an empty secretName"));
     }
 
     #[test]

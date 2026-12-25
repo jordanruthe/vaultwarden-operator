@@ -524,7 +524,9 @@ step_verify_legacy_migration() {
 step_verify_v1alpha1_api() {
   log "Verifying the deprecated v1alpha1 API"
   local out
-  if out="$(kubectl apply -n app-test -f - 2>&1 <<'EOF'
+  local entry expected
+  while IFS='|' read -r entry expected; do
+    if out="$(kubectl apply -n app-test -f - 2>&1 <<EOF
 apiVersion: secrets.vaultwarden.io/v1alpha1
 kind: VaultwardenSecret
 metadata:
@@ -532,15 +534,17 @@ metadata:
   namespace: app-test
 spec:
   data:
-    - key: a
-      secretName: test-secret
-      vaultwardenSecret: test-secret
+    - $entry
 EOF
-  )"; then
-    die "a v1alpha1 CR using vaultwardenSecret was accepted: $out"
-  fi
-  [[ "$out" == *"vaultwardenSecret was removed in 1.0; rename it to secretName"* ]] \
-    || die "rejection did not carry the CEL message: $out"
+    )"; then
+      die "an invalid v1alpha1 CR was accepted ($entry): $out"
+    fi
+    [[ "$out" == *"$expected"* ]] || die "rejection of $entry did not say '$expected': $out"
+  done <<'EOF'
+{key: a, vaultwardenSecret: test-secret}|vaultwardenSecret was removed in 1.0; rename it to secretName
+{key: a, secretName: test-secret, vaultwardenSecret: test-secret}|vaultwardenSecret was removed in 1.0; rename it to secretName
+{key: a}|secretName is required
+EOF
 
   out="$(kubectl apply -n app-test -f - 2>&1 <<'EOF'
 apiVersion: secrets.vaultwarden.io/v1alpha1
