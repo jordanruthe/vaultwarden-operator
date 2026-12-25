@@ -18,7 +18,6 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tokio::time::{self, Instant};
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::metrics::Metrics;
 use auth::{authenticate, refresh_token, AuthError};
@@ -99,16 +98,26 @@ pub struct VaultClient {
     metrics: Arc<Metrics>,
 }
 
+/// How to log in to Vaultwarden.
+#[derive(Clone)]
+pub struct Login {
+    pub email: String,
+    pub password: String,
+    /// API key. Used instead of the password grant when both parts are set.
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    /// Vaultwarden sees each ID as a separate device, and sends an email about new ones, so
+    /// this must stay the same across restarts.
+    pub device_id: String,
+}
+
 impl VaultClient {
     /// Create and authenticate a new `VaultClient`.
     ///
     /// Runs the full auth flow immediately; returns an error if auth fails.
     pub async fn new(
         base_url: impl Into<String>,
-        email: impl Into<String>,
-        password: impl Into<String>,
-        client_id: Option<String>,
-        client_secret: Option<String>,
+        login: Login,
         min_refresh_interval: Duration,
         metrics: Arc<Metrics>,
     ) -> Result<Self, VaultError> {
@@ -118,9 +127,13 @@ impl VaultClient {
             .expect("reqwest client build");
 
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let email = email.into();
-        let password = password.into();
-        let device_id = Uuid::new_v4().to_string();
+        let Login {
+            email,
+            password,
+            client_id,
+            client_secret,
+            device_id,
+        } = login;
 
         let (access_token, refresh_tok, expires_in, sym_key) = authenticate(
             &http,
@@ -487,10 +500,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// Mirrors `InitializeAPIClient` from Go's `init.go`.
 pub async fn initialize_vault_client(
     base_url: &str,
-    email: &str,
-    password: &str,
-    client_id: Option<String>,
-    client_secret: Option<String>,
+    login: Login,
     min_refresh_interval: Duration,
     metrics: Arc<Metrics>,
 ) -> Result<VaultClient, VaultError> {
@@ -506,10 +516,7 @@ pub async fn initialize_vault_client(
 
         match VaultClient::new(
             base_url,
-            email,
-            password,
-            client_id.clone(),
-            client_secret.clone(),
+            login.clone(),
             min_refresh_interval,
             metrics.clone(),
         )
@@ -543,6 +550,7 @@ mod tests {
     struct FakeServer {
         upgraded: AtomicBool,
         logins: AtomicUsize,
+        devices: std::sync::Mutex<std::collections::BTreeSet<String>>,
     }
 
     impl FakeServer {
@@ -609,6 +617,10 @@ mod tests {
                     }
                     let request = String::from_utf8_lossy(&request);
                     let path = request.split(' ').nth(1).unwrap();
+                    if let Some((_, rest)) = request.split_once("deviceIdentifier=") {
+                        let device = rest.split('&').next().unwrap().to_string();
+                        self.devices.lock().unwrap().insert(device);
+                    }
                     let body = self.respond(path).to_string();
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
@@ -628,10 +640,13 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         VaultClient::new(
             server.clone().serve().await,
-            "u@example.com",
-            "pw",
-            None,
-            None,
+            Login {
+                email: "u@example.com".into(),
+                password: "pw".into(),
+                client_id: None,
+                client_secret: None,
+                device_id: "device".into(),
+            },
             min_refresh_interval,
             Arc::new(Metrics::default()),
         )
@@ -659,6 +674,20 @@ mod tests {
         assert_eq!(logins(), 1);
         client.renew_rejected_token("t").await.unwrap();
         assert_eq!(logins(), 2);
+    }
+
+    /// Vaultwarden sends an email for each new device.
+    #[tokio::test]
+    async fn all_logins_use_the_given_device_id() {
+        let server = Arc::new(FakeServer::default());
+        let client = connect(&server, Duration::ZERO).await;
+        client.renew_rejected_token("t").await.unwrap();
+        connect(&server, Duration::ZERO).await;
+        assert_eq!(server.logins.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *server.devices.lock().unwrap(),
+            ["device".to_string()].into()
+        );
     }
 
     /// Upgrading an account to V2 encryption keeps its sessions, so the operator has to

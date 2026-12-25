@@ -35,7 +35,7 @@ use controller::{error_policy, force_sync_predicate, reconcile, Context, RetryBa
 use crd::VaultwardenSecret;
 use metrics::Metrics;
 use policy::AccessPolicy;
-use vault::initialize_vault_client;
+use vault::{initialize_vault_client, Login};
 
 /// Default vault cache refresh interval. Reconciles read the in-memory cache; this
 /// controls how fresh that cache is (independent of per-CR `spec.syncInterval`).
@@ -128,8 +128,8 @@ async fn main() -> anyhow::Result<()> {
     // Once `acquire` returns, this process is the active leader.
     // ---------------------------------------------------------------------------
     let leader_cfg = leader::LeaderConfig::from_env(&kube_client);
-    let (lease_lock, acquired_at) = leader::acquire(kube_client.clone(), &leader_cfg).await;
-    let lease_lock = Arc::new(lease_lock);
+    let leadership = leader::acquire(kube_client.clone(), &leader_cfg).await;
+    let lease_lock = Arc::new(leadership.lock);
 
     // ---------------------------------------------------------------------------
     // Lease renewal task
@@ -143,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
     let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel::<()>();
     let lease_lock_renew = lease_lock.clone();
     let renewal = tokio::spawn(async move {
-        leader::keep_renewing(&lease_lock_renew, acquired_at, &leader_cfg).await;
+        leader::keep_renewing(&lease_lock_renew, leadership.renewed_at, &leader_cfg).await;
         let _ = lease_lost_tx.send(());
     });
 
@@ -151,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
     let work = async {
         info!("running as leader; initializing vault client");
         let started = tokio::select! {
-            started = start(&kube_client, metrics) => started?,
+            started = start(&kube_client, leadership.lease_uid, metrics) => started?,
             _ = signal.clone() => return Ok(()),
         };
         run_controller(started, signal.clone()).await;
@@ -194,7 +194,11 @@ struct Started {
 
 /// Everything the leader does before the controller can run: read the configuration, log
 /// in to Vaultwarden, and migrate old resources.
-async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<Started> {
+async fn start(
+    kube_client: &Client,
+    device_id: String,
+    metrics: Arc<Metrics>,
+) -> anyhow::Result<Started> {
     // ---------------------------------------------------------------------------
     // Configuration from environment (only read after becoming leader so standby
     // pods don't need vault credentials or establish Vaultwarden sessions)
@@ -263,10 +267,13 @@ async fn start(kube_client: &Client, metrics: Arc<Metrics>) -> anyhow::Result<St
     // ---------------------------------------------------------------------------
     let vault_client = initialize_vault_client(
         &vault_url,
-        &vault_email,
-        &vault_password,
-        client_id,
-        client_secret,
+        Login {
+            email: vault_email,
+            password: vault_password,
+            client_id,
+            client_secret,
+            device_id,
+        },
         cache_min_refresh_interval,
         metrics.clone(),
     )

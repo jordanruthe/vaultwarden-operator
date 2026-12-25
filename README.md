@@ -131,6 +131,12 @@ with `adoptExistingSecret`: without `target.type`, it becomes `Opaque`.
 
 > **Upgrading:** apply the new CRD before or together with the operator (a `helm upgrade` does both; the `helm.sh/resource-policy: keep` annotation only prevents deletion on uninstall). An old CRD schema silently prunes `secretName`, `vault`, `defaultVault`, `field`, `customField`, `adoptExistingSecret`, and `target`.
 
+#### Upgrading to 1.0.1
+
+- **Each installation is now one device in Vaultwarden.** Earlier versions logged in as a new device on
+  every start, and Vaultwarden sent an email about each one. You get one last email after upgrading. The
+  old `vaultwarden-operator` devices of the account are no longer used.
+
 #### Upgrading to 1.0.0
 
 - **The CRD is now `secrets.vaultwarden.io/v1`.** `v1alpha1` is still served, so existing manifests keep
@@ -155,7 +161,7 @@ Stay on the 1.0 chart, which keeps its CRD, and run the 0.6.0 image:
 
 ```sh
 helm upgrade vaultwarden-operator vaultwarden-operator/vaultwarden-operator \
-  --namespace vaultwarden-operator-system --version 1.0.0 --reuse-values --set image.tag=0.6.0
+  --namespace vaultwarden-operator-system --version 1.0.1 --reuse-values --set image.tag=0.6.0
 ```
 
 Existing Secrets stay as they are and keep syncing. But 0.6.0 doesn't watch Secrets that 1.0 has

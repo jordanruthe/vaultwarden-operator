@@ -26,16 +26,17 @@
 use std::time::Duration;
 
 use gethostname::gethostname;
-use kube::Client;
-use kube_leader_election::{LeaseLock, LeaseLockParams};
+use kube::{Client, ResourceExt};
+use kube_leader_election::{LeaseLock, LeaseLockParams, LeaseLockResult};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Default name of the `coordination.k8s.io/v1` Lease object.
 const DEFAULT_LEASE_NAME: &str = "vaultwarden-operator-leader";
 
-/// How long until an unrenewed lease expires and another candidate may take over.
-const LEASE_TTL: Duration = Duration::from_secs(15);
+/// How long until an unrenewed lease expires and another candidate may take over. Only a
+/// crashed leader makes others wait that long, as a normal exit releases the lease.
+const LEASE_TTL: Duration = Duration::from_secs(30);
 
 /// How often the leader renews the lease. Should be well under `LEASE_TTL`.
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
@@ -43,9 +44,14 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 /// How soon to try again after a failed renewal.
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long to wait for one attempt to acquire or renew the lease. A request can get stuck,
+/// so this leaves time to try again before `RENEW_DEADLINE`.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// How long after the last successful renewal the leader gives up. The rest of `LEASE_TTL`
-/// is for stopping before a successor starts.
-const RENEW_DEADLINE: Duration = Duration::from_secs(11);
+/// is for stopping before a successor starts. API servers with slow etcd disks can stall for
+/// more than 10 seconds, and giving up means restarting the operator.
+const RENEW_DEADLINE: Duration = Duration::from_secs(24);
 
 /// How long to wait before confirming a newly acquired lease.
 const SETTLE_TIME: Duration = Duration::from_secs(1);
@@ -92,14 +98,22 @@ impl LeaderConfig {
     }
 }
 
+/// A held lease.
+pub struct Leadership {
+    pub lock: LeaseLock,
+    /// When the lease was last renewed.
+    pub renewed_at: Instant,
+    /// UID of the Lease object. It is unique to this installation, and stays the same when
+    /// the operator restarts or another replica takes over.
+    pub lease_uid: String,
+}
+
 /// Block until this instance acquires the leader lease.
 ///
 /// Loops, calling `try_acquire_or_renew` every [`RENEW_INTERVAL`], until
 /// `acquired_lease == true`. While waiting, a `SIGTERM` (or `ctrl-c` locally)
 /// causes a clean exit so standby pods don't linger past the pod grace period.
-///
-/// Returns the [`LeaseLock`] that is now held by this instance, and when it was last renewed.
-pub async fn acquire(client: Client, cfg: &LeaderConfig) -> (LeaseLock, Instant) {
+pub async fn acquire(client: Client, cfg: &LeaderConfig) -> Leadership {
     info!(
         holder = %cfg.holder_id,
         namespace = %cfg.namespace,
@@ -118,16 +132,23 @@ pub async fn acquire(client: Client, cfg: &LeaderConfig) -> (LeaseLock, Instant)
     );
 
     loop {
-        match lock.try_acquire_or_renew().await {
+        match try_acquire_or_renew(&lock).await {
             Ok(result) if result.acquired_lease => {
                 // Taking over isn't atomic: two candidates can both be told they succeeded,
                 // but the Lease only names the last one. Check again once that has settled.
                 tokio::time::sleep(SETTLE_TIME).await;
                 let started = Instant::now();
-                match lock.try_acquire_or_renew().await {
-                    Ok(result) if result.acquired_lease => {
+                match try_acquire_or_renew(&lock).await {
+                    Ok(LeaseLockResult {
+                        acquired_lease: true,
+                        lease: Some(lease),
+                    }) => {
                         info!(holder = %cfg.holder_id, "acquired leadership");
-                        return (lock, started);
+                        return Leadership {
+                            lock,
+                            renewed_at: started,
+                            lease_uid: lease.uid().expect("the API server sets a UID"),
+                        };
                     }
                     Ok(_) => debug!(holder = %cfg.holder_id, "another candidate won the lease"),
                     Err(e) => warn!(err = %e, "error confirming the lease; will retry"),
@@ -151,6 +172,13 @@ pub async fn acquire(client: Client, cfg: &LeaderConfig) -> (LeaseLock, Instant)
             }
         }
     }
+}
+
+async fn try_acquire_or_renew(lock: &LeaseLock) -> anyhow::Result<LeaseLockResult> {
+    tokio::time::timeout(REQUEST_TIMEOUT, lock.try_acquire_or_renew())
+        .await
+        .map_err(|_| anyhow::anyhow!("no response within {REQUEST_TIMEOUT:?}"))?
+        .map_err(Into::into)
 }
 
 /// Renew the already-acquired lease on a loop.
@@ -187,7 +215,8 @@ where
 
         // Measured from before the request, as the server may set the time any moment after.
         let started = Instant::now();
-        match tokio::time::timeout_at(deadline, renew()).await {
+        let give_up_at = deadline.min(started + REQUEST_TIMEOUT);
+        match tokio::time::timeout_at(give_up_at, renew()).await {
             Ok(Ok(true)) => {
                 last_renewed = started;
                 // Not from now: after a slow response, little time would be left to retry.
@@ -203,8 +232,8 @@ where
                 next_try = Instant::now() + RETRY_INTERVAL;
             }
             Err(_) => {
-                warn!("could not renew the lease in time");
-                return;
+                warn!("no response to the lease renewal; trying again");
+                next_try = Instant::now();
             }
         }
     }
@@ -278,6 +307,32 @@ mod tests {
         let failing_since = Instant::now();
         renew_until_lost(failing_since, || async { Err::<bool, _>("unavailable") }).await;
         assert_eq!(failing_since.elapsed(), RENEW_DEADLINE);
+    }
+
+    /// Seen on a cluster with a slow etcd disk: requests got no response for 14 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn survives_a_stalled_api_server() {
+        let start = Instant::now();
+        let stalled = Duration::from_secs(5)..Duration::from_secs(19);
+        let mut calls = 0;
+        renew_until_lost(start, || {
+            calls += 1;
+            // The first request got lost. Those after it are answered once the stall ends.
+            let lost = calls == 1;
+            let held = start.elapsed() < Duration::from_secs(60);
+            let stalled = stalled.clone();
+            async move {
+                if lost {
+                    std::future::pending::<()>().await;
+                }
+                if stalled.contains(&start.elapsed()) {
+                    tokio::time::sleep_until(start + stalled.end).await;
+                }
+                Ok::<_, String>(held)
+            }
+        })
+        .await;
+        assert!(start.elapsed() >= Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]
